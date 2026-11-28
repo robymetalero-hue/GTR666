@@ -15,6 +15,7 @@ import DateRangePicker, { DateRange } from '../components/DateRangePicker';
 import ThreeDHourlySalesChart from '../components/ThreeDHourlySalesChart';
 import Phase3ResiliencePanel from '../components/Phase3ResiliencePanel';
 import { backupDatabaseToDrive } from "../utils/driveBackup";
+import { hasPermission, isAdminUser } from "../utils/permissions";
 
 const CardSkeleton = () => (
     <div className="bg-white dark:bg-[#0c111e] p-6 rounded-[28px] border border-slate-200/60 dark:border-slate-850/40 shadow-xl shadow-slate-200/20 dark:shadow-slate-900/40 animate-pulse">
@@ -57,6 +58,8 @@ export default function Dashboard() {
         periodSummary: {
             totalSales: 0,
             totalProfit: 0,
+            positiveItemsProfitBob: 0,
+            belowCostLossBob: 0,
             totalTx: 0,
             totalItems: 0,
             avgTicket: 0,
@@ -69,12 +72,15 @@ export default function Dashboard() {
             growthProfitPct: 0,
             growthTxPct: 0
         },
+        belowCostItems: [] as any[],
         lowStock: [] as any[],
         topProducts: [] as any[],
         salesTrend: [] as any[],
         paymentDistribution: [] as any[],
         hourlySales: [] as any[]
     });
+
+    const canSeeProfits = isAdminUser(user) || hasPermission(user, 'view_profits') || hasPermission(user, 'view_profits_admin');
 
     const [loading, setLoading] = useState(true);
     const [insights, setInsights] = useState<any[]>([]);
@@ -85,7 +91,7 @@ export default function Dashboard() {
     const [profitabilityData, setProfitabilityData] = useState<{ byCategory: any[]; bySeller: any[]; totals: any }>({
         byCategory: [],
         bySeller: [],
-        totals: { units_sold: 0, gross_revenue: 0, total_discounts: 0, net_revenue: 0, total_cost: 0, net_profit: 0, margin_pct: 0 }
+        totals: { unitsSold: 0, grossSalesBob: 0, discountsBob: 0, returnsBob: 0, netSalesBob: 0, cogsBob: 0, netProfitBob: 0, marginPct: 0 }
     });
     const [loadingProfitability, setLoadingProfitability] = useState(false);
     const [profitabilityTab, setProfitabilityTab] = useState<'categories' | 'sellers'>('categories');
@@ -224,14 +230,14 @@ export default function Dashboard() {
             return;
         }
         const headers = isCat
-            ? ['Categoria', 'Unidades Vendidas', 'Ingresos Brutos (USD)', 'Descuentos (USD)', 'Ventas Netas (USD)', 'Costo Mercaderia (USD)', 'Utilidad Neta (USD)', 'Margen (%)']
-            : ['Vendedor', 'Transacciones', 'Unidades Vendidas', 'Ingresos Brutos (USD)', 'Descuentos (USD)', 'Ventas Netas (USD)', 'Costo Mercaderia (USD)', 'Utilidad Neta (USD)', 'Margen (%)'];
+            ? ['Categoria', 'Unidades Vendidas', 'Ingresos Brutos (Bs)', 'Descuentos (Bs)', 'Devoluciones (Bs)', 'Ventas Netas (Bs)', 'Costo Mercaderia (Bs)', 'Utilidad Neta (Bs)', 'Margen (%)']
+            : ['Vendedor', 'Transacciones', 'Unidades Vendidas', 'Ingresos Brutos (Bs)', 'Descuentos (Bs)', 'Devoluciones (Bs)', 'Ventas Netas (Bs)', 'Costo Mercaderia (Bs)', 'Utilidad Neta (Bs)', 'Margen (%)'];
 
         const csvLines = [
             headers.join(','),
             ...rows.map((r: any) => isCat
-                ? [`"${r.category}"`, r.units_sold, r.gross_revenue.toFixed(2), r.allocated_discount.toFixed(2), r.net_revenue.toFixed(2), r.total_cost.toFixed(2), r.net_profit.toFixed(2), r.margin_pct.toFixed(2)].join(',')
-                : [`"${r.seller_name}"`, r.transactions_count, r.units_sold, r.gross_revenue.toFixed(2), r.total_discounts.toFixed(2), r.net_revenue.toFixed(2), r.total_cost.toFixed(2), r.net_profit.toFixed(2), r.margin_pct.toFixed(2)].join(',')
+                ? [`"${r.category}"`, r.unitsSold ?? 0, Number(r.grossSalesBob || 0).toFixed(2), Number(r.discountsBob || 0).toFixed(2), Number(r.returnsBob || 0).toFixed(2), Number(r.netSalesBob || 0).toFixed(2), Number(r.cogsBob || 0).toFixed(2), Number(r.netProfitBob || 0).toFixed(2), Number(r.marginPct || 0).toFixed(1)].join(',')
+                : [`"${r.sellerName}"`, r.transactionsCount ?? 0, r.unitsSold ?? 0, Number(r.grossSalesBob || 0).toFixed(2), Number(r.discountsBob || 0).toFixed(2), Number(r.returnsBob || 0).toFixed(2), Number(r.netSalesBob || 0).toFixed(2), Number(r.cogsBob || 0).toFixed(2), Number(r.netProfitBob || 0).toFixed(2), Number(r.marginPct || 0).toFixed(1)].join(',')
             )
         ];
         const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -478,11 +484,19 @@ export default function Dashboard() {
                 </div>
 
                 {/* 2. Total Net Profit & Margin */}
-                {(user?.role === 'admin' || user?.role === 'propietario') ? (
-                    <div className="bg-white dark:bg-[#0c111e] p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200/70 dark:border-slate-850 shadow-xs relative overflow-hidden group hover:border-blue-500/40 transition-all">
+                {canSeeProfits ? (
+                    <div className={`bg-white dark:bg-[#0c111e] p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl border shadow-xs relative overflow-hidden group transition-all ${
+                        (stats.periodSummary?.totalProfit || 0) < 0
+                            ? 'border-rose-300/80 dark:border-rose-800/60 hover:border-rose-500/50'
+                            : 'border-slate-200/70 dark:border-slate-850 hover:border-blue-500/40'
+                    }`}>
                         <div className="flex items-center justify-between mb-1.5 sm:mb-2 gap-1">
                             <span className="text-[9px] sm:text-[10px] font-black text-slate-400 uppercase tracking-wider sm:tracking-widest leading-tight">Utilidad Estimada</span>
-                            <div className="w-7 h-7 sm:w-10 sm:h-10 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-xl sm:rounded-2xl flex items-center justify-center border border-blue-500/10 shrink-0">
+                            <div className={`w-7 h-7 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl flex items-center justify-center border shrink-0 ${
+                                (stats.periodSummary?.totalProfit || 0) < 0
+                                    ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20'
+                                    : 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/10'
+                            }`}>
                                 <DollarSign size={15} className="sm:w-[18px] sm:h-[18px]" />
                             </div>
                         </div>
@@ -490,11 +504,19 @@ export default function Dashboard() {
                             <div className="h-7 sm:h-8 w-24 sm:w-28 bg-slate-100 dark:bg-slate-800 rounded-xl animate-pulse mt-2"></div>
                         ) : (
                             <>
-                                <span className="text-base sm:text-2xl font-black font-mono tabular-nums text-blue-600 dark:text-blue-400 tracking-tight block truncate">
+                                <span className={`text-base sm:text-2xl font-black font-mono tabular-nums tracking-tight block truncate ${
+                                    (stats.periodSummary?.totalProfit || 0) < 0
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : 'text-blue-600 dark:text-blue-400'
+                                }`}>
                                     Bs. {(stats.periodSummary?.totalProfit || 0).toFixed(2)}
                                 </span>
                                 <div className="flex flex-wrap items-center justify-between gap-1 mt-1.5 sm:mt-2.5 text-[10px] sm:text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                                    <span className="bg-blue-500/10 text-blue-700 dark:text-blue-300 px-1.5 sm:px-2 py-0.5 rounded-lg text-[9px] sm:text-[10px] font-extrabold flex items-center gap-0.5 tabular-nums">
+                                    <span className={`px-1.5 sm:px-2 py-0.5 rounded-lg text-[9px] sm:text-[10px] font-extrabold flex items-center gap-0.5 tabular-nums ${
+                                        (stats.periodSummary?.profitMarginPct || 0) < 0
+                                            ? 'bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                                            : 'bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                                    }`}>
                                         <Percent size={10} /> {(stats.periodSummary?.profitMarginPct || 0).toFixed(1)}%
                                     </span>
                                     <span className="text-[9px] sm:text-[10px] font-extrabold text-slate-400 tabular-nums">
@@ -566,6 +588,63 @@ export default function Dashboard() {
                 </div>
 
             </div>
+
+            {/* Diagnostic Alert for Items Sold Below System Cost */}
+            {canSeeProfits && !loading && stats.belowCostItems && stats.belowCostItems.length > 0 && (
+                <div className="bg-amber-50/90 dark:bg-amber-950/25 border border-amber-300/80 dark:border-amber-800/60 rounded-3xl p-4 sm:p-5 flex flex-col gap-3 shadow-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-start gap-3">
+                            <div className="p-2.5 bg-amber-500/15 text-amber-600 dark:text-amber-400 rounded-2xl shrink-0">
+                                <ShieldAlert size={20} />
+                            </div>
+                            <div>
+                                <span className="text-xs font-black text-amber-950 dark:text-amber-200 uppercase tracking-wide block">
+                                    Alerta de Margen: {stats.belowCostItems.length} registro(s) vendidos por debajo de su costo en sistema
+                                </span>
+                                <p className="text-[11px] text-amber-800 dark:text-amber-300/90 font-medium mt-0.5">
+                                    Las demás ventas del periodo generaron <strong className="font-mono text-emerald-700 dark:text-emerald-400">+Bs. {(stats.periodSummary?.positiveItemsProfitBob || 0).toFixed(2)}</strong>, pero los siguientes ítems restaron <strong className="font-mono text-rose-600 dark:text-rose-400">Bs. {(stats.periodSummary?.belowCostLossBob || 0).toFixed(2)}</strong> al venderse a un precio en Bs menor a su costo en dólares convertido al T.C. de la venta:
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                    <div className="overflow-x-auto rounded-2xl border border-amber-200/80 dark:border-amber-900/50 bg-white/90 dark:bg-[#0c111e]/90">
+                        <table className="w-full text-left border-collapse text-[11px]">
+                            <thead>
+                                <tr className="border-b border-amber-100 dark:border-slate-800 text-[9.5px] font-black uppercase text-slate-400">
+                                    <th className="p-2.5">Ticket</th>
+                                    <th className="p-2.5">Producto</th>
+                                    <th className="p-2.5">Vendedor</th>
+                                    <th className="p-2.5 text-right">Cant.</th>
+                                    <th className="p-2.5 text-right">Precio Vendido</th>
+                                    <th className="p-2.5 text-right">Costo Sistema (T.C.)</th>
+                                    <th className="p-2.5 text-right">Impacto Utilidad</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-850 font-bold">
+                                {stats.belowCostItems.map((it: any, idx: number) => (
+                                    <tr key={`${it.sale_id}-${it.product_id}-${idx}`} className="hover:bg-amber-50/40 dark:hover:bg-slate-900/50">
+                                        <td className="p-2.5 font-mono text-indigo-600 dark:text-indigo-400 whitespace-nowrap">#{it.sale_id}</td>
+                                        <td className="p-2.5 text-slate-800 dark:text-slate-100">
+                                            <span className="uppercase font-extrabold">{it.product_name}</span>
+                                            {it.sku && <span className="ml-1.5 text-[9.5px] font-mono text-slate-400">SKU {it.sku}</span>}
+                                        </td>
+                                        <td className="p-2.5 uppercase text-slate-500 dark:text-slate-400">{it.seller_name}</td>
+                                        <td className="p-2.5 text-right font-mono">{it.quantity} u.</td>
+                                        <td className="p-2.5 text-right font-mono text-slate-800 dark:text-slate-200">Bs. {Number(it.unit_price_bob || 0).toFixed(2)}</td>
+                                        <td className="p-2.5 text-right font-mono text-slate-500 dark:text-slate-400">
+                                            Bs. {Number(it.unit_cost_bob || 0).toFixed(2)}
+                                            <span className="block text-[9px] text-slate-400">(${Number(it.unit_cost_usd || 0).toFixed(2)} × {it.exchange_rate})</span>
+                                        </td>
+                                        <td className="p-2.5 text-right font-mono font-black text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                            Bs. {Number(it.loss_bob || 0).toFixed(2)}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            )}
 
             {/* AI Insights & Alerts Banner */}
             <AnimatePresence>
@@ -684,7 +763,7 @@ export default function Dashboard() {
                                             formatter={(value: any) => [`Bs. ${Number(value).toFixed(2)}`, '']}
                                         />
                                         <Area type="monotone" dataKey="total" name="Ventas Total" stroke="#10b981" strokeWidth={3} fillOpacity={1} fill="url(#salesGrad)" />
-                                        {user?.role === 'admin' && (
+                                        {canSeeProfits && (
                                             <Area type="monotone" dataKey="profit" name="Utilidad Neta" stroke="#3b82f6" strokeWidth={2} fillOpacity={1} fill="url(#profitGrad)" />
                                         )}
                                         {dateRange.compare && (
@@ -708,7 +787,7 @@ export default function Dashboard() {
                                             formatter={(value: any) => [`Bs. ${Number(value).toFixed(2)}`, '']}
                                         />
                                         <Bar dataKey="total" name="Ventas Total" fill="#10b981" radius={[8, 8, 0, 0]} />
-                                        {user?.role === 'admin' && (
+                                        {canSeeProfits && (
                                             <Bar dataKey="profit" name="Utilidad Neta" fill="#3b82f6" radius={[8, 8, 0, 0]} />
                                         )}
                                     </BarChart>
@@ -729,7 +808,7 @@ export default function Dashboard() {
                                             formatter={(value: any) => [`Bs. ${Number(value).toFixed(2)}`, '']}
                                         />
                                         <Line type="monotone" dataKey="total" name="Ventas Total" stroke="#10b981" strokeWidth={3} dot={{ r: 4 }} />
-                                        {user?.role === 'admin' && (
+                                        {canSeeProfits && (
                                             <Line type="monotone" dataKey="profit" name="Utilidad Neta" stroke="#3b82f6" strokeWidth={2} dot={{ r: 3 }} />
                                         )}
                                     </LineChart>
@@ -822,7 +901,7 @@ export default function Dashboard() {
                         data={stats.hourlySales}
                         exchangeRate={exchangeRate}
                         isLoading={loading}
-                        isAdmin={user?.role === 'admin'}
+                        isAdmin={canSeeProfits}
                         title="Rendimiento de Ventas por Hora (24h)"
                         subtitle="Gráfico volumétrico 3D interactivo con rotación espacial 360°, métricas y zoom táctil"
                     />
@@ -868,8 +947,10 @@ export default function Dashboard() {
 
                                         <div className="flex items-center justify-between text-[10px] font-semibold text-slate-400 mt-1">
                                             <span>Monto: Bs. {(p.total_revenue || 0).toFixed(2)}</span>
-                                            {user?.role === 'admin' && p.total_profit !== undefined && (
-                                                <span className="text-blue-500">Util: Bs. {(p.total_profit || 0).toFixed(2)}</span>
+                                            {canSeeProfits && p.total_profit !== undefined && (
+                                                <span className={Number(p.total_profit) < 0 ? 'text-rose-500 font-bold' : 'text-blue-500'}>
+                                                    Util: Bs. {(p.total_profit || 0).toFixed(2)}
+                                                </span>
                                             )}
                                         </div>
                                     </div>
@@ -949,35 +1030,51 @@ export default function Dashboard() {
                         <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800">
                             <span className="text-[9px] font-black uppercase text-slate-400 block">Ventas Brutas</span>
                             <span className="text-sm font-black font-mono text-slate-800 dark:text-white">
-                                ${(Number(profitabilityData.totals.gross_revenue) || 0).toFixed(2)}
+                                Bs. {(Number(profitabilityData.totals.grossSalesBob) || 0).toFixed(2)}
                             </span>
                         </div>
                         <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800">
-                            <span className="text-[9px] font-black uppercase text-slate-400 block">Descuentos</span>
+                            <span className="text-[9px] font-black uppercase text-slate-400 block">Descuentos / Dev.</span>
                             <span className="text-sm font-black font-mono text-rose-500">
-                                -${(Number(profitabilityData.totals.total_discounts) || 0).toFixed(2)}
+                                -Bs. {((Number(profitabilityData.totals.discountsBob) || 0) + (Number(profitabilityData.totals.returnsBob) || 0)).toFixed(2)}
                             </span>
                         </div>
                         <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800">
                             <span className="text-[9px] font-black uppercase text-slate-400 block">Ventas Netas</span>
                             <span className="text-sm font-black font-mono text-blue-600 dark:text-blue-400">
-                                ${(Number(profitabilityData.totals.net_revenue) || 0).toFixed(2)}
+                                Bs. {(Number(profitabilityData.totals.netSalesBob) || 0).toFixed(2)}
                             </span>
                         </div>
                         <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-800">
                             <span className="text-[9px] font-black uppercase text-slate-400 block">Costo Total (COGS)</span>
                             <span className="text-sm font-black font-mono text-amber-600 dark:text-amber-400">
-                                ${(Number(profitabilityData.totals.total_cost) || 0).toFixed(2)}
+                                Bs. {(Number(profitabilityData.totals.cogsBob) || 0).toFixed(2)}
                             </span>
                         </div>
-                        <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30">
-                            <span className="text-[9px] font-black uppercase text-emerald-600 dark:text-emerald-400 block">Utilidad Neta Real</span>
-                            <div className="flex items-baseline gap-2">
-                                <span className="text-sm font-black font-mono text-emerald-600 dark:text-emerald-400">
-                                    ${(Number(profitabilityData.totals.net_profit) || 0).toFixed(2)}
+                        <div className={`p-3 rounded-2xl border ${
+                            (Number(profitabilityData.totals.netProfitBob) || 0) < 0
+                                ? 'bg-rose-500/10 border-rose-500/30'
+                                : 'bg-emerald-500/10 border-emerald-500/30'
+                        }`}>
+                            <span className={`text-[9px] font-black uppercase block ${
+                                (Number(profitabilityData.totals.netProfitBob) || 0) < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                            }`}>Utilidad Neta Real</span>
+                            <div className="flex items-baseline gap-2 flex-wrap">
+                                <span className={`text-sm font-black font-mono ${
+                                    (Number(profitabilityData.totals.netProfitBob) || 0) < 0
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : 'text-emerald-600 dark:text-emerald-400'
+                                }`}>
+                                    Bs. {(Number(profitabilityData.totals.netProfitBob) || 0).toFixed(2)}
                                 </span>
-                                <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-300">
-                                    ({(Number(profitabilityData.totals.margin_pct) || 0).toFixed(1)}%)
+                                <span className={`text-[10px] font-black ${
+                                    (Number(profitabilityData.totals.netProfitBob) || 0) < 0
+                                        ? 'text-rose-600 dark:text-rose-300'
+                                        : 'text-emerald-600 dark:text-emerald-300'
+                                }`}>
+                                    ({(Number(profitabilityData.totals.marginPct) || 0).toFixed(1)}%)
                                 </span>
                             </div>
                         </div>
@@ -996,7 +1093,7 @@ export default function Dashboard() {
                                     <th className="p-3">Categoría / Departamento</th>
                                     <th className="p-3 text-right">Unidades</th>
                                     <th className="p-3 text-right">Ventas Brutas</th>
-                                    <th className="p-3 text-right">Descuentos</th>
+                                    <th className="p-3 text-right">Desc. / Dev.</th>
                                     <th className="p-3 text-right">Ventas Netas</th>
                                     <th className="p-3 text-right">Costo (COGS)</th>
                                     <th className="p-3 text-right">Utilidad Neta</th>
@@ -1012,18 +1109,24 @@ export default function Dashboard() {
                                     profitabilityData.byCategory.map((row: any, idx: number) => (
                                         <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
                                             <td className="p-3 uppercase text-slate-800 dark:text-slate-100 font-black">{row.category}</td>
-                                            <td className="p-3 text-right font-mono">{row.units_sold} pz</td>
-                                            <td className="p-3 text-right font-mono">${Number(row.gross_revenue).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-rose-500">-${Number(row.allocated_discount).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-blue-600 dark:text-blue-400">${Number(row.net_revenue).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-slate-500">${Number(row.total_cost).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-emerald-600 dark:text-emerald-400 font-black">
-                                                ${Number(row.net_profit).toFixed(2)}
-                                                <span className="block text-[9px] text-slate-400">({(Number(row.net_profit) * (exchangeRate || 6.96)).toFixed(2)} Bs)</span>
+                                            <td className="p-3 text-right font-mono">{row.netUnits ?? row.unitsSold ?? 0} pz</td>
+                                            <td className="p-3 text-right font-mono">Bs. {Number(row.grossSalesBob || 0).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-rose-500">-Bs. {(Number(row.discountsBob || 0) + Number(row.returnsBob || 0)).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-blue-600 dark:text-blue-400">Bs. {Number(row.netSalesBob || 0).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-slate-500">Bs. {Number(row.cogsBob || 0).toFixed(2)}</td>
+                                            <td className={`p-3 text-right font-mono font-black ${Number(row.netProfitBob || 0) < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                                Bs. {Number(row.netProfitBob || 0).toFixed(2)}
+                                                <span className="block text-[9px] text-slate-400">(${Number(row.netProfitUsd || 0).toFixed(2)} USD)</span>
                                             </td>
                                             <td className="p-3 text-right font-mono">
-                                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${Number(row.margin_pct) >= 25 ? 'bg-emerald-500/10 text-emerald-500' : 'bg-amber-500/10 text-amber-500'}`}>
-                                                    {Number(row.margin_pct).toFixed(1)}%
+                                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                                                    Number(row.marginPct || 0) < 0
+                                                        ? 'bg-rose-500/10 text-rose-500'
+                                                        : Number(row.marginPct || 0) >= 20
+                                                        ? 'bg-emerald-500/10 text-emerald-500'
+                                                        : 'bg-amber-500/10 text-amber-500'
+                                                }`}>
+                                                    {Number(row.marginPct || 0).toFixed(1)}%
                                                 </span>
                                             </td>
                                         </tr>
@@ -1039,7 +1142,7 @@ export default function Dashboard() {
                                     <th className="p-3 text-right">Ventas (Tx)</th>
                                     <th className="p-3 text-right">Unidades</th>
                                     <th className="p-3 text-right">Ventas Brutas</th>
-                                    <th className="p-3 text-right">Descuentos Otorgados</th>
+                                    <th className="p-3 text-right">Desc. / Dev.</th>
                                     <th className="p-3 text-right">Ventas Netas</th>
                                     <th className="p-3 text-right">Costo (COGS)</th>
                                     <th className="p-3 text-right">Utilidad Generada</th>
@@ -1054,20 +1157,26 @@ export default function Dashboard() {
                                 ) : (
                                     profitabilityData.bySeller.map((row: any, idx: number) => (
                                         <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
-                                            <td className="p-3 uppercase text-slate-800 dark:text-slate-100 font-black">{row.seller_name}</td>
-                                            <td className="p-3 text-right font-mono">{row.transactions_count}</td>
-                                            <td className="p-3 text-right font-mono">{row.units_sold} pz</td>
-                                            <td className="p-3 text-right font-mono">${Number(row.gross_revenue).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-rose-500">-${Number(row.total_discounts).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-blue-600 dark:text-blue-400">${Number(row.net_revenue).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-slate-500">${Number(row.total_cost).toFixed(2)}</td>
-                                            <td className="p-3 text-right font-mono text-emerald-600 dark:text-emerald-400 font-black">
-                                                ${Number(row.net_profit).toFixed(2)}
-                                                <span className="block text-[9px] text-slate-400">({(Number(row.net_profit) * (exchangeRate || 6.96)).toFixed(2)} Bs)</span>
+                                            <td className="p-3 uppercase text-slate-800 dark:text-slate-100 font-black">{row.sellerName}</td>
+                                            <td className="p-3 text-right font-mono">{row.transactionsCount}</td>
+                                            <td className="p-3 text-right font-mono">{row.unitsSold} pz</td>
+                                            <td className="p-3 text-right font-mono">Bs. {Number(row.grossSalesBob || 0).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-rose-500">-Bs. {(Number(row.discountsBob || 0) + Number(row.returnsBob || 0)).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-blue-600 dark:text-blue-400">Bs. {Number(row.netSalesBob || 0).toFixed(2)}</td>
+                                            <td className="p-3 text-right font-mono text-slate-500">Bs. {Number(row.cogsBob || 0).toFixed(2)}</td>
+                                            <td className={`p-3 text-right font-mono font-black ${Number(row.netProfitBob || 0) < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                                Bs. {Number(row.netProfitBob || 0).toFixed(2)}
+                                                <span className="block text-[9px] text-slate-400">(${Number(row.netProfitUsd || 0).toFixed(2)} USD)</span>
                                             </td>
                                             <td className="p-3 text-right font-mono">
-                                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${Number(row.margin_pct) >= 25 ? 'bg-emerald-500/10 text-emerald-500' : 'bg-amber-500/10 text-amber-500'}`}>
-                                                    {Number(row.margin_pct).toFixed(1)}%
+                                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                                                    Number(row.marginPct || 0) < 0
+                                                        ? 'bg-rose-500/10 text-rose-500'
+                                                        : Number(row.marginPct || 0) >= 20
+                                                        ? 'bg-emerald-500/10 text-emerald-500'
+                                                        : 'bg-amber-500/10 text-amber-500'
+                                                }`}>
+                                                    {Number(row.marginPct || 0).toFixed(1)}%
                                                 </span>
                                             </td>
                                         </tr>

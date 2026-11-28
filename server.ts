@@ -291,7 +291,6 @@ async function startServer() {
       '/api/catalog/version',
       '/api/auth/login',
       '/api/auth/recover-password',
-      '/api/auth/verify-supervisor',
       '/api/inventory-counts/lock-status',
       '/api/offline-sales/count'
     ];
@@ -502,11 +501,40 @@ async function startServer() {
     }
   }
 
+  const getGlobalKioskModeEnabled = (): boolean => {
+    try {
+      const row = db.prepare("SELECT value FROM settings WHERE key = 'kiosk_mode'").get() as any;
+      return Boolean(row && String(row.value).toLowerCase() === 'true');
+    } catch {
+      return false;
+    }
+  };
+
+  const hasValidSupervisorToken = (req: any): boolean => {
+    try {
+      const raw = String(req.headers['x-supervisor-token'] || '').trim();
+      if (!raw || raw === 'null' || raw === 'undefined') return false;
+      const decoded = jwt.verify(raw, JWT_SECRET) as any;
+      if (!decoded || decoded.type !== 'supervisor_unlock' || !decoded.id) return false;
+      const supRow = db.prepare('SELECT id, role FROM users WHERE id = ?').get(decoded.id) as any;
+      if (!supRow) return false;
+      const supRole = String(supRow.role || '').toLowerCase();
+      return supRole === 'admin' || supRole === 'administrador' || supRole === 'propietario' || Number(supRow.id) === 1;
+    } catch {
+      return false;
+    }
+  };
+
   const isKioskLockedRequest = (req: any): boolean => {
-    return (
+    const explicitLocked =
       String(req.headers['x-kiosk-locked'] || '').toLowerCase().trim() === 'true' ||
-      String(req.query?.kiosk_locked || '').toLowerCase().trim() === 'true'
-    );
+      String(req.query?.kiosk_locked || '').toLowerCase().trim() === 'true';
+
+    if (explicitLocked) return true;
+    if (hasValidSupervisorToken(req)) return false;
+
+    // Server-authoritative global Kiosk lock: cannot be bypassed by clearing localStorage or omitting headers
+    return getGlobalKioskModeEnabled();
   };
 
   const KIOSK_FORBIDDEN_STOCK_PERMISSIONS = new Set([
@@ -518,7 +546,14 @@ async function startServer() {
     'make_refunds',
     'edit_prices',
     'modify_prices',
-    'preview_quantities_in_count'
+    'preview_quantities_in_count',
+    'view_reports',
+    'view_audit',
+    'admin_users',
+    'admin_settings',
+    'view_costs',
+    'view_profits',
+    'manage_credits'
   ]);
 
   const enforcePermission = (permissionKey: string) => {
@@ -858,6 +893,17 @@ async function startServer() {
   // Environment Status & Verification Endpoint
   app.get("/api/environment/status", (req, res) => {
     const isSandbox = isCurrentContextSandbox();
+    const verifiedUser = (req as any).verifiedUser;
+    const uRole = String(verifiedUser?.role || '').toLowerCase();
+    const isAdmin = !isKioskLockedRequest(req) && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+
+    if (!isAdmin) {
+      return res.json({
+        environment: isSandbox ? "sandbox" : "production",
+        isSandbox
+      });
+    }
+
     let productsCount = 0;
     let salesCount = 0;
     try {
@@ -1051,10 +1097,39 @@ async function startServer() {
       }
 
       if (!supervisorUser) {
+        const auditUser = (req as any).auditUser || {};
+        try {
+          insertSystemAuditLog({
+            eventType: 'desbloqueo_supervisor_fallido',
+            category: 'seguridad',
+            module: 'kiosco',
+            action: 'Intento fallido de desbloqueo de supervisor en Modo Kiosco',
+            severity: 'warning',
+            entityType: 'terminal',
+            entityId: 'kiosk_lock',
+            entityName: 'Terminal Kiosco',
+            userId: auditUser.userId || null,
+            userName: auditUser.userName || 'cajero',
+            userRole: auditUser.userRole || 'vendedor',
+            reason: 'Credenciales de supervisor incorrectas',
+            status: 'failed'
+          });
+        } catch (_) {}
         return res.status(401).json({ 
           error: "Credenciales de supervisor incorrectas o usuario no posee privilegios de administrador/propietario." 
         });
       }
+
+      const supervisorToken = jwt.sign(
+        {
+          type: 'supervisor_unlock',
+          id: supervisorUser.id,
+          username: supervisorUser.username,
+          role: supervisorUser.role
+        },
+        JWT_SECRET,
+        { expiresIn: '30m' }
+      );
 
       const auditUser = (req as any).auditUser || {};
       try {
@@ -1079,6 +1154,7 @@ async function startServer() {
 
       res.json({
         success: true,
+        supervisorToken,
         supervisor: {
           id: supervisorUser.id,
           username: supervisorUser.username,
@@ -1727,6 +1803,9 @@ async function startServer() {
       if (!verifiedUser) {
         return res.status(401).json({ error: "No autorizado. Se requiere sesión verificada." });
       }
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite modificar cuentas de usuario desde Kiosco." });
+      }
       const requesterId = verifiedUser.id;
       const requesterRole = String(verifiedUser.role || '').toLowerCase();
       
@@ -1748,9 +1827,16 @@ async function startServer() {
           });
         }
 
-        // Even if Main Admin updates themselves, username, role and full permissions stay fixed
-        const fullPermissions: Record<string, boolean> = {};
+        // Preserve existing role (e.g., propietario) and full permissions instead of downgrading
+        let existingPerms: Record<string, boolean> = {};
+        try {
+          existingPerms = JSON.parse(targetUser.permissions || "{}");
+        } catch (_) {}
+        const fullPermissions: Record<string, boolean> = { ...existingPerms };
         for (const k in SERVER_DEFAULT_PERMISSIONS) {
+          fullPermissions[k] = true;
+        }
+        for (const k of ['view_reports', 'admin_users', 'admin_settings', 'view_costs', 'view_profits', 'view_audit', 'access_admin_panel', 'add_products', 'edit_products', 'delete_products', 'increase_stock', 'adjust_stock', 'make_refunds', 'edit_prices', 'modify_prices', 'preview_quantities_in_count']) {
           fullPermissions[k] = true;
         }
 
@@ -1758,9 +1844,11 @@ async function startServer() {
         const finalPassword = password && password.trim() 
           ? (isPasswordHashed(password.trim()) ? password.trim() : hashPassword(password.trim()))
           : (oldUser ? oldUser.password : "");
+        const preservedRole = targetUser.role || 'propietario';
+        const finalEmail = email !== undefined ? (email || null) : (targetUser.email || null);
 
         db.prepare('UPDATE users SET username = ?, password = ?, role = ?, permissions = ?, email = ? WHERE id = ?')
-          .run(targetUser.username, finalPassword, 'admin', JSON.stringify(fullPermissions), email || null, id);
+          .run(targetUser.username, finalPassword, preservedRole, JSON.stringify(fullPermissions), finalEmail, id);
 
         syncAfterWrite("users");
         return res.json({ success: true, message: "Cuenta de Administrador Principal actualizada correctamente manteniendo acceso total." });
@@ -1812,6 +1900,13 @@ async function startServer() {
       // Audit user modification (Omit passwords for security)
       try {
         const auditUser = (req as any).auditUser || {};
+        const safeOldUser = oldUser ? {
+          id: oldUser.id,
+          username: oldUser.username,
+          role: oldUser.role,
+          email: oldUser.email,
+          permissions: oldUser.permissions
+        } : null;
         insertSystemAuditLog({
           eventType: 'modificacion_usuario',
           category: 'usuarios',
@@ -1827,8 +1922,8 @@ async function startServer() {
           affectedUserId: id,
           affectedUserName: lowerNewUsername,
           reason: req.body.reason || 'Modificación manual de cuenta/permisos de usuario',
-          beforeData: oldUser,
-          afterData: { username: lowerNewUsername, role, email, permissions },
+          beforeData: safeOldUser,
+          afterData: { username: lowerNewUsername, role: finalRole, email: finalEmail, permissions: JSON.parse(finalPermissions || "{}") },
           status: 'success'
         });
       } catch (auditErr: any) {
@@ -2145,13 +2240,19 @@ Debes responder estrictamente usando el siguiente formato JSON. No incluyas otra
   });
 
   // REST API: AI Diagnostics, Functional Analysis & Integrity Audits
-  // STRICT ADMIN RBAC: Only admin, propietario or master system accounts can access diagnostic endpoints
+  // STRICT ADMIN RBAC: Only verified admin/propietario accounts (and never while Kiosk-locked)
   app.use("/api/diagnose", (req, res, next) => {
-    const role = String(req.headers['x-user-role'] || (req as any).auditUser?.userRole || '').toLowerCase();
-    const username = String(req.headers['x-user-username'] || (req as any).auditUser?.userName || '').toLowerCase();
-    const userId = (req as any).auditUser?.userId;
-
-    const isAdmin = role === 'admin' || role === 'propietario' || role === 'administrador' || username === 'admin' || username === 'roby' || userId === 1;
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({
+        error: "Operación bloqueada en Modo Kiosco: el diagnóstico técnico está deshabilitado en terminales Kiosco."
+      });
+    }
+    const verifiedUser = (req as any).verifiedUser;
+    if (!verifiedUser) {
+      return res.status(401).json({ error: "Sesión de administrador requerida." });
+    }
+    const role = String(verifiedUser.role || '').toLowerCase();
+    const isAdmin = role === 'admin' || role === 'propietario' || role === 'administrador' || isMainAdmin(verifiedUser);
 
     if (!isAdmin) {
       return res.status(403).json({
@@ -3095,7 +3196,8 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       res.setHeader('X-Inventory-Version', String(versions.inventoryVersion));
 
       const verifiedUser = (req as any).verifiedUser;
-      const isAuthorizedCostViewer = !!(verifiedUser && (
+      const isKioskReq = isKioskLockedRequest(req);
+      const isAuthorizedCostViewer = !isKioskReq && !!(verifiedUser && (
         isMainAdmin(verifiedUser) ||
         ['admin', 'administrador', 'propietario'].includes(String(verifiedUser.role || '').toLowerCase()) ||
         (verifiedUser.permissions && (verifiedUser.permissions.view_costs || verifiedUser.permissions.view_purchase_prices))
@@ -4071,7 +4173,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/product-groups", (req, res) => {
+  app.post("/api/product-groups", enforcePermission('edit_products'), (req, res) => {
     const { name, description, color, product_ids } = req.body;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: "El nombre del grupo es obligatorio." });
@@ -4101,7 +4203,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.put("/api/product-groups/:id", (req, res) => {
+  app.put("/api/product-groups/:id", enforcePermission('edit_products'), (req, res) => {
     const { id } = req.params;
     const { name, description, color, product_ids } = req.body;
     if (!name || !String(name).trim()) {
@@ -4137,7 +4239,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.delete("/api/product-groups/:id", (req, res) => {
+  app.delete("/api/product-groups/:id", enforcePermission('edit_products'), (req, res) => {
     const { id } = req.params;
     try {
       db.transaction(() => {
@@ -4504,7 +4606,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   });
 
   // Firestore Transaction Ledger & Cryptographic Integrity Verification Endpoint
-  app.get("/api/firestore/transaction-ledger", (req, res) => {
+  app.get("/api/firestore/transaction-ledger", enforceAdmin, (req, res) => {
     try {
       const limit = Math.min(parseInt(String(req.query.limit || "50")), 200);
       const ledger = getRecentFirestoreLedger(limit);
@@ -4519,7 +4621,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   });
 
   // Firestore Write Integrity Summary Statistics Endpoint
-  app.get("/api/firestore/integrity-stats", (req, res) => {
+  app.get("/api/firestore/integrity-stats", enforceAdmin, (req, res) => {
     try {
       const stats = getFirestoreLedgerStats();
       res.json({
@@ -4536,16 +4638,24 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/products/:id/audit-history", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: el historial de auditoría de inventario no está disponible en Kiosco." });
+      }
+      const verifiedUser = (req as any).verifiedUser;
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      const canViewInvHistory = isAdmin || userPerms.view_inventory === true || userPerms.view_stock_movements === true || userPerms.view_audit === true;
+      if (!canViewInvHistory) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el historial de auditoría del producto." });
+      }
+
       const prodId = Number(id);
       const product = db.prepare('SELECT id, name, sku, category, stock, price_unit, price_cost, updated_at FROM products WHERE id = ?').get(id) as any;
       if (!product) {
         return res.status(404).json({ error: "Producto no encontrado" });
       }
 
-      const verifiedUser = (req as any).verifiedUser;
-      const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
-      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       // 1. Stock Arrivals (Purchases / Ingreso de existencias)
@@ -4865,6 +4975,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/products/:id/kardex", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: el kárdex de inventario está restringido." });
+      }
+      const verifiedUser = (req as any).verifiedUser;
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_movements !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el kárdex del producto." });
+      }
       const product = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
       if (!product) {
         return res.status(404).json({ error: "Producto no encontrado" });
@@ -4925,10 +5045,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Intelligent Restock & Low-Stock Alerts based on 30-day sales velocity
   app.get("/api/inventory/restock-alerts", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: las alertas de reposición no están disponibles en Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_reports !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar alertas de reposición." });
+      }
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       const rateRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('exchange_rate') as any;
@@ -5063,10 +5189,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/products/:id/price-history", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_audit !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el historial de precios." });
+      }
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       let logs = db.prepare(`
@@ -5088,10 +5220,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Global inventory audit logs (legacy fallback)
   app.get("/api/inventory-audit", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_audit !== true && userPerms.view_stock_movements !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar la auditoría de inventario." });
+      }
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       let logs = db.prepare(`
@@ -5112,6 +5250,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Global system audit logs (advanced search, filters & pagination)
   app.get("/api/system-audit", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: los registros de auditoría no están disponibles en Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
@@ -5245,11 +5386,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  // Log custom system audit from client
+  // Log custom system audit from client (strictly bound to verified JWT identity)
   app.post("/api/system-audit", (req, res) => {
     try {
       const auditUser = (req as any).auditUser || {};
-      const payload = req.body;
+      const payload = req.body || {};
 
       if (payload.severity === 'critical' && !payload.reason) {
         return res.status(400).json({ error: "Motivo obligatorio para registrar eventos críticos." });
@@ -5257,9 +5398,12 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
       const logId = insertSystemAuditLog({
         ...payload,
-        userId: payload.userId || auditUser.userId,
-        userName: payload.userName || auditUser.userName,
-        userRole: payload.userRole || auditUser.userRole,
+        userId: auditUser.userId,
+        userName: auditUser.userName,
+        userRole: auditUser.userRole,
+        user_id: auditUser.userId,
+        user_name: auditUser.userName,
+        user_role: auditUser.userRole,
         userAgent: auditUser.userAgent,
         ipAddress: auditUser.ipAddress,
         status: payload.status || 'success'
@@ -5275,6 +5419,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/products/:id/sales-history", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: el historial global de ventas por producto está restringido." });
+      }
+      const verifiedUser = (req as any).verifiedUser;
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_movements !== true && userPerms.view_reports !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el historial global de ventas de este producto." });
+      }
       const sales = db.prepare(`
         SELECT 
           s.id as sale_id,
@@ -5307,7 +5461,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/departments", (req, res) => {
+  app.post("/api/departments", enforcePermission('edit_products'), (req, res) => {
     const { name } = req.body;
     if (!name || !name.trim()) {
       return res.status(400).json({ error: "El nombre del departamento es requerido." });
@@ -5321,7 +5475,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.delete("/api/departments/:id", (req, res) => {
+  app.delete("/api/departments/:id", enforcePermission('edit_products'), (req, res) => {
     const { id } = req.params;
     try {
       db.prepare('DELETE FROM departments WHERE id = ?').run(id);
@@ -5337,10 +5491,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // REST API: Stock Arrivals (Ingreso de Existencias)
   app.get("/api/stock-arrivals", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: los ingresos de mercadería no están visibles en Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_movements !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar ingresos de existencias." });
+      }
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       const query = `
@@ -5548,6 +5708,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     const { id } = req.params;
     const { points } = req.body;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite modificar puntos manualmente desde Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       if (!verifiedUser) {
         return res.status(401).json({ error: "Sesión requerida." });
@@ -6100,8 +6263,15 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Endpoint: Download specific snapshot
   app.get("/api/backup/download-snapshot/:filename", enforcePermission('admin_settings'), (req, res) => {
     try {
-      const filename = path.basename(req.params.filename);
-      const filePath = path.join(BACKUP_DIR, filename);
+      const filename = path.basename(String(req.params.filename || ''));
+      if (!filename.startsWith('snapshot_') || !filename.endsWith('.db')) {
+        return res.status(400).json({ error: "Nombre de archivo de instantánea inválido." });
+      }
+      const baseDir = path.resolve(BACKUP_DIR);
+      const filePath = path.resolve(baseDir, filename);
+      if (!filePath.startsWith(baseDir + path.sep)) {
+        return res.status(403).json({ error: "Ruta de archivo no permitida." });
+      }
       if (fs.existsSync(filePath)) {
         res.download(filePath, filename);
       } else {
@@ -6115,8 +6285,15 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Endpoint: Restore from specific snapshot
   app.post("/api/backup/restore-snapshot/:filename", enforcePermission('admin_settings'), async (req, res) => {
     try {
-      const filename = path.basename(req.params.filename);
-      const filePath = path.join(BACKUP_DIR, filename);
+      const filename = path.basename(String(req.params.filename || ''));
+      if (!filename.startsWith('snapshot_') || !filename.endsWith('.db')) {
+        return res.status(400).json({ error: "Nombre de archivo de instantánea inválido." });
+      }
+      const baseDir = path.resolve(BACKUP_DIR);
+      const filePath = path.resolve(baseDir, filename);
+      if (!filePath.startsWith(baseDir + path.sep)) {
+        return res.status(403).json({ error: "Ruta de archivo no permitida." });
+      }
 
       if (!fs.existsSync(filePath)) {
         return res.status(404).json({ error: "Archivo de instantánea no encontrado en el servidor." });
@@ -6395,10 +6572,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         ORDER BY p.name ASC
       `).all() as any[];
 
+      // Exchange rate for USD -> BOB conversion (products.price_cost is stored in USD)
+      const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
+      const exchangeRate = rateRow?.value ? parseFloat(rateRow.value) : 6.96;
+
       let totalCatalogItems = productsMetrics.length;
       let totalStockUnits = 0;
-      let totalStockCostBob = 0;
-      let totalTrappedCapitalBob = 0;
+      let totalStockCostUsd = 0;
+      let totalTrappedCapitalUsd = 0;
       let dormantProductsCount = 0;
       let criticalStockoutCount = 0;
       let warningStockoutCount = 0;
@@ -6406,12 +6587,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
       const processedProducts = productsMetrics.map(prod => {
         const stock = Number(prod.stock || 0);
-        const cost = Number(prod.price_cost || 0);
+        const costUsd = Number(prod.price_cost || 0);
+        const costBob = Number((costUsd * exchangeRate).toFixed(2));
         const unitsSold30d = Number(prod.units_sold_30d || 0);
-        const totalValue = stock * cost;
+        const totalValueUsd = stock * costUsd;
+        const totalValueBob = Number((totalValueUsd * exchangeRate).toFixed(2));
 
         totalStockUnits += stock;
-        totalStockCostBob += totalValue;
+        totalStockCostUsd += totalValueUsd;
 
         // Daily run rate over 30 days
         const dailyRunRate = unitsSold30d / 30.0;
@@ -6425,7 +6608,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         } else if (unitsSold30d === 0) {
           daysOfStockLeft = 999;
           stockRisk = 'dormant';
-          totalTrappedCapitalBob += totalValue;
+          totalTrappedCapitalUsd += totalValueUsd;
           dormantProductsCount++;
         } else {
           daysOfStockLeft = Math.round(stock / dailyRunRate);
@@ -6449,9 +6632,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           sku: prod.sku,
           category: prod.category,
           stock,
-          cost,
-          price: prod.price_unit,
-          totalValueBob: totalValue,
+          cost: costBob,
+          costUsd,
+          price: Number((Number(prod.price_unit || 0) * exchangeRate).toFixed(2)),
+          totalValueBob,
           unitsSold30d,
           dailyRunRate: Number(dailyRunRate.toFixed(2)),
           daysOfStockLeft,
@@ -6472,18 +6656,19 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         .sort((a, b) => a.daysOfStockLeft - b.daysOfStockLeft)
         .slice(0, 15);
 
-      // Category margins calculation
+      // Category margins calculation (strictly last 30 days, converting USD cost to BOB using sale exchange_rate)
       const categoryMargins = db.prepare(`
         SELECT 
           COALESCE(p.category, 'Sin Categoría') as category,
           COUNT(DISTINCT p.id) as total_products,
           COALESCE(SUM(si.quantity), 0) as units_sold,
           COALESCE(SUM(si.quantity * (CASE WHEN s.currency = 'USD' THEN si.price * s.exchange_rate ELSE si.price END)), 0) as revenue,
-          COALESCE(SUM(si.quantity * (CASE WHEN s.currency = 'USD' THEN COALESCE(si.cost, p.price_cost, 0) * s.exchange_rate ELSE COALESCE(si.cost, p.price_cost, 0) END)), 0) as cost
-        FROM products p
-        LEFT JOIN sale_items si ON si.product_id = p.id
-        LEFT JOIN sales s ON s.id = si.sale_id AND s.created_at >= datetime('now', '-30 days')
-        GROUP BY p.category
+          COALESCE(SUM(si.quantity * (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate)), 0) as cost
+        FROM sale_items si
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
+        WHERE s.created_at >= datetime('now', '-30 days')
+        GROUP BY COALESCE(p.category, 'Sin Categoría')
         HAVING revenue > 0 OR units_sold > 0
         ORDER BY revenue DESC
       `).all() as any[];
@@ -6521,19 +6706,15 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
 
-      // Exchange rate for USD display
-      const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
-      const exchangeRate = rateRow?.value ? parseFloat(rateRow.value) : 6.96;
-
       res.json({
         success: true,
         summary: {
           totalCatalogItems,
           totalStockUnits,
-          totalStockCostBob: Number(totalStockCostBob.toFixed(2)),
-          totalStockCostUsd: Number((totalStockCostBob / exchangeRate).toFixed(2)),
-          trappedCapitalBob: Number(totalTrappedCapitalBob.toFixed(2)),
-          trappedCapitalUsd: Number((totalTrappedCapitalBob / exchangeRate).toFixed(2)),
+          totalStockCostBob: Number((totalStockCostUsd * exchangeRate).toFixed(2)),
+          totalStockCostUsd: Number(totalStockCostUsd.toFixed(2)),
+          trappedCapitalBob: Number((totalTrappedCapitalUsd * exchangeRate).toFixed(2)),
+          trappedCapitalUsd: Number(totalTrappedCapitalUsd.toFixed(2)),
           dormantProductsCount,
           criticalStockoutCount,
           warningStockoutCount,
@@ -6587,7 +6768,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           si.product_id,
           si.quantity,
           si.price,
-          COALESCE(si.cost, p.price_cost, 0) as unit_cost_usd,
+          COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) as unit_cost_usd,
           COALESCE(p.category, 'Sin Categoría') as category,
           s.user_id,
           COALESCE(u.username, 'Cajero') as seller_name,
@@ -6786,7 +6967,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         })
         .sort((a, b) => b.netProfitBob - a.netProfitBob);
 
-      const totals = byCategory.reduce(
+      const totals = Array.from(categoryMap.values()).reduce(
         (acc, c) => {
           acc.unitsSold += c.unitsSold;
           acc.netUnits += c.netUnits;
@@ -7094,14 +7275,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/sales", (req, res) => {
     try {
       const { startDate, endDate, limit, offset, lazy, kiosk_own_today } = req.query as { startDate?: string; endDate?: string; limit?: string; offset?: string; lazy?: string; kiosk_own_today?: string };
-      const isKioskRestricted = kiosk_own_today === 'true' || kiosk_own_today === '1';
+      const isKioskRestricted = kiosk_own_today === 'true' || kiosk_own_today === '1' || isKioskLockedRequest(req);
       const verifiedUser = (req as any).verifiedUser;
       const verifiedRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdminOrPropietario = !isKioskRestricted && !!(verifiedUser && (
         isMainAdmin(verifiedUser) ||
         ['admin', 'administrador', 'propietario'].includes(verifiedRole)
       ));
-      const userId = verifiedUser ? verifiedUser.id : (req.headers['x-user-id'] ? Number(req.headers['x-user-id']) : null);
+      const userId = verifiedUser ? verifiedUser.id : null;
       
       let viewOwnSalesOnly = isKioskRestricted;
       if (!isAdminOrPropietario) {
@@ -7207,8 +7388,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/sales/:id", (req, res) => {
     const { id } = req.params;
     const verifiedUser = (req as any).verifiedUser;
+    const isKioskReq = isKioskLockedRequest(req);
     const verifiedRole = String(verifiedUser?.role || '').toLowerCase();
-    const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser));
+    const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser)));
 
     try {
       const sale = db.prepare(`
@@ -7239,8 +7421,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/sales/:id/items", (req, res) => {
     const { id } = req.params;
     const verifiedUser = (req as any).verifiedUser;
+    const isKioskReq = isKioskLockedRequest(req);
     const verifiedRole = String(verifiedUser?.role || '').toLowerCase();
-    const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser));
+    const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser)));
 
     try {
       const parentSale = db.prepare('SELECT user_id FROM sales WHERE id = ?').get(id) as any;
@@ -7251,7 +7434,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(403).json({ error: "No tienes autorización para consultar los artículos de ventas de otros vendedores." });
       }
 
-      const isAuthorizedCostViewer = !!(verifiedUser && (
+      const isAuthorizedCostViewer = !isKioskReq && !!(verifiedUser && (
         isMainAdmin(verifiedUser) ||
         ['admin', 'administrador', 'propietario'].includes(verifiedRole) ||
         (verifiedUser.permissions && (verifiedUser.permissions.view_costs || verifiedUser.permissions.view_purchase_prices))
@@ -7855,6 +8038,8 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           ? (typeof userRow.permissions === 'string' ? JSON.parse(userRow.permissions) : userRow.permissions)
           : (verifiedUser?.permissions || {});
         const canModifyPrices = isAdmin || !!userPerms.modify_prices || !!userPerms.edit_prices;
+        const canSellBelowCost = isAdmin || !!userPerms.sell_below_cost;
+        const canViewCostsForError = isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices;
         const effectiveUserId = (verifiedUser && (!isAdmin || !user_id))
           ? Number(verifiedUser.id)
           : Number(user_id || verifiedUser?.id || 1);
@@ -8062,7 +8247,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         // Pre-validate prices of all items against official SQLite catalog & calculate expected total
         let expectedSubtotal = 0;
         for (const item of items) {
-          const prodCheck = db.prepare('SELECT id, name, sku, price_unit, price_bulk FROM products WHERE id = ?').get(item.product_id) as any;
+          const prodCheck = db.prepare('SELECT id, name, sku, price_unit, price_bulk, price_cost FROM products WHERE id = ?').get(item.product_id) as any;
           if (!prodCheck) {
             return res.status(400).json({ error: `El producto con ID ${item.product_id} no existe en el inventario.` });
           }
@@ -8129,6 +8314,41 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
               return res.status(403).json({
                 error: `Venta rechazada: No tienes autorización para alterar el precio unitario de "${prodCheck.name}". Precio oficial: ${officialUnitLabel} / Mayorista: ${officialBulkLabel}.`
+              });
+            }
+          }
+
+          // Enforce sell_below_cost permission on effective unit price (including proportional ticket discount)
+          const unitCostUsd = Number(prodCheck.price_cost) || 0;
+          if (!canSellBelowCost && unitCostUsd > 0) {
+            const lineSubtotalOrig = safeQty * safePrice;
+            const proratedDiscOrig = authoritativeSubtotal > 0 ? (safeDiscount * (lineSubtotalOrig / authoritativeSubtotal)) : 0;
+            const effectiveUnitOrig = (lineSubtotalOrig - proratedDiscOrig) / safeQty;
+            const effectiveUnitBob = safeCurrency === 'USD' ? effectiveUnitOrig * currentRate : effectiveUnitOrig;
+            const minCostBob = unitCostUsd * currentRate;
+            if (effectiveUnitBob < minCostBob - 0.05) {
+              try {
+                insertSystemAuditLog({
+                  eventType: 'denegacion_acceso',
+                  category: 'ventas',
+                  module: 'seguridad',
+                  action: 'Intento de Venta Bajo Costo',
+                  severity: 'warning',
+                  entityType: 'producto',
+                  entityId: item.product_id,
+                  entityName: prodCheck.name,
+                  userId: userRow?.id || user_id,
+                  userName: uName,
+                  userRole: uRole,
+                  reason: `Intento de vender "${prodCheck.name}" a Bs. ${effectiveUnitBob.toFixed(2)} por debajo de su costo en sistema (Bs. ${minCostBob.toFixed(2)}) sin permiso sell_below_cost.`,
+                  status: 'failed'
+                });
+              } catch (_) {}
+
+              return res.status(403).json({
+                error: canViewCostsForError
+                  ? `Venta rechazada: El precio de "${prodCheck.name}" (Bs. ${effectiveUnitBob.toFixed(2)}) está por debajo de su costo registrado (Bs. ${minCostBob.toFixed(2)}).`
+                  : `Venta rechazada: El precio ingresado para "${prodCheck.name}" está por debajo del mínimo permitido por el sistema. Solicita autorización a administración.`
               });
             }
           }
@@ -8545,6 +8765,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // REST API: Accounts Receivable (Cuentas por Cobrar)
   app.get("/api/accounts-receivable", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: las cuentas por cobrar están restringidas en Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
@@ -8570,6 +8793,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/accounts-receivable/:id/history", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
@@ -8592,6 +8818,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   });
 
   app.post("/api/accounts-receivable/:id/pay", (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite registrar abonos de crédito desde Kiosco." });
+    }
     const { id } = req.params;
     const { amount, payment_method, user_id, notes } = req.body;
     const clientOpId = req.body.clientOperationId || req.body.client_operation_id || null;
@@ -11222,20 +11451,18 @@ DIRECTIVAS CRÍTICAS:
   const insightsCache = new Map<string, { data: any[]; expiresAt: number }>();
   let geminiQuotaCooldownUntil = 0;
 
-  app.get("/api/dashboard/insights", async (req, res) => {
+  app.get("/api/dashboard/insights", enforcePermission('view_reports'), async (req, res) => {
     try {
-      const { startDate, endDate } = req.query;
-      const cacheKey = `${startDate || 'default'}_${endDate || 'default'}`;
+      const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+      const rawStart = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : '';
+      const rawEnd = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : '';
+      const validRange = isoDateRe.test(rawStart) && isoDateRe.test(rawEnd);
+      const cacheKey = validRange ? `${rawStart}_${rawEnd}` : 'default_default';
 
       const now = Date.now();
       const cached = insightsCache.get(cacheKey);
       if (cached && cached.expiresAt > now) {
         return res.json(cached.data);
-      }
-      
-      let dateFilter = "substr(s.created_at, 1, 10) >= substr(date('now', '-7 days', 'localtime'), 1, 10)";
-      if (startDate && endDate) {
-        dateFilter = `substr(s.created_at, 1, 10) >= '${startDate}' AND substr(s.created_at, 1, 10) <= '${endDate}'`;
       }
       
       const sales = db.prepare(`
@@ -11246,16 +11473,27 @@ DIRECTIVAS CRÍTICAS:
         ORDER BY substr(created_at, 1, 10) ASC
       `).all();
       
-      const topProducts = db.prepare(`
-        SELECT p.name, SUM(si.quantity) as qty
-        FROM sale_items si
-        JOIN products p ON si.product_id = p.id
-        JOIN sales s ON si.sale_id = s.id
-        WHERE ${dateFilter}
-        GROUP BY p.id
-        ORDER BY qty DESC
-        LIMIT 3
-      `).all() as any[];
+      const topProducts = (validRange
+        ? db.prepare(`
+            SELECT p.name, SUM(si.quantity) as qty
+            FROM sale_items si
+            JOIN products p ON si.product_id = p.id
+            JOIN sales s ON si.sale_id = s.id
+            WHERE substr(s.created_at, 1, 10) >= ? AND substr(s.created_at, 1, 10) <= ?
+            GROUP BY p.id
+            ORDER BY qty DESC
+            LIMIT 3
+          `).all(rawStart, rawEnd)
+        : db.prepare(`
+            SELECT p.name, SUM(si.quantity) as qty
+            FROM sale_items si
+            JOIN products p ON si.product_id = p.id
+            JOIN sales s ON si.sale_id = s.id
+            WHERE substr(s.created_at, 1, 10) >= substr(date('now', '-7 days', 'localtime'), 1, 10)
+            GROUP BY p.id
+            ORDER BY qty DESC
+            LIMIT 3
+          `).all()) as any[];
 
       const lowStockCount = (db.prepare("SELECT COUNT(*) as count FROM products WHERE stock <= stock_alarm").get() as any)?.count || 0;
 
@@ -11366,17 +11604,18 @@ DIRECTIVAS CRÍTICAS:
       const todaySales = db.prepare("SELECT COALESCE(SUM(CASE WHEN currency='USD' THEN total * exchange_rate ELSE total END), 0) as total FROM sales WHERE substr(created_at, 1, 10) = ?").get(todayStr) as any;
       const lowStock = db.prepare("SELECT * FROM products WHERE stock <= stock_alarm").all();
       
-      // Punto 4: Cálculo de Utilidades con costos históricos de sale_items, deduciendo descuentos y devoluciones
+      // Punto 4: Cálculo de Utilidades con costos históricos de sale_items (fallback seguro a p.price_cost), deduciendo descuentos y devoluciones
       const todayGrossProfit = (db.prepare(`
         SELECT COALESCE(SUM(
           CASE 
-            WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-              (CASE WHEN s.currency='USD' THEN (si.price - si.cost) * s.exchange_rate ELSE si.price - (si.cost * s.exchange_rate) END) * si.quantity
+            WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+              (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
             ELSE 0 
           END
         ), 0) as gross_profit
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
         WHERE substr(s.created_at, 1, 10) = ?
       `).get(todayStr) as any)?.gross_profit || 0;
 
@@ -11391,14 +11630,15 @@ DIRECTIVAS CRÍTICAS:
           COALESCE(SUM(CASE WHEN s.currency='USD' THEN sr.refund_amount * s.exchange_rate ELSE sr.refund_amount END), 0) as total_refunds,
           COALESCE(SUM(
             CASE 
-              WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                (CASE WHEN s.currency='USD' THEN si.cost * s.exchange_rate ELSE si.cost * s.exchange_rate END) * sr.quantity
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) * sr.quantity
               ELSE 0 
             END
           ), 0) as returned_costs
         FROM sale_returns sr
         JOIN sale_items si ON si.id = sr.sale_item_id
         JOIN sales s ON s.id = sr.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
         WHERE substr(sr.created_at, 1, 10) = ?
       `).get(todayStr) as any;
 
@@ -11444,14 +11684,31 @@ DIRECTIVAS CRÍTICAS:
         SELECT 
           COALESCE(SUM(
             CASE 
-              WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                (CASE WHEN s.currency='USD' THEN (si.price - si.cost) * s.exchange_rate ELSE si.price - (si.cost * s.exchange_rate) END) * si.quantity
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
               ELSE 0 
             END
           ), 0) as gross_profit,
+          COALESCE(SUM(
+            CASE 
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0
+                   AND (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) >= 0
+              THEN (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
+              ELSE 0
+            END
+          ), 0) as positive_items_profit,
+          COALESCE(SUM(
+            CASE 
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0
+                   AND (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) < 0
+              THEN (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
+              ELSE 0
+            END
+          ), 0) as below_cost_loss,
           COALESCE(SUM(si.quantity), 0) as total_items
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
         ${currentWhere.whereSql}
       `).get(...currentWhere.params) as any;
 
@@ -11468,20 +11725,23 @@ DIRECTIVAS CRÍTICAS:
           COALESCE(SUM(sr.quantity), 0) as total_returned_items,
           COALESCE(SUM(
             CASE 
-              WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                (CASE WHEN s.currency='USD' THEN si.cost * s.exchange_rate ELSE si.cost * s.exchange_rate END) * sr.quantity
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) * sr.quantity
               ELSE 0 
             END
           ), 0) as total_returned_costs
         FROM sale_returns sr
         JOIN sale_items si ON si.id = sr.sale_item_id
         JOIN sales s ON s.id = sr.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
         ${currReturnsWhere.whereSql}
       `).get(...currReturnsWhere.params) as any;
 
       const grossPeriodSales = Number(periodSalesRow?.total_sales || 0);
       const totalTx = Number(periodSalesRow?.total_tx || 0);
       const periodGross = Number(periodGrossProfitRow?.gross_profit || 0);
+      const positiveItemsProfitBob = Number((Number(periodGrossProfitRow?.positive_items_profit || 0)).toFixed(2));
+      const belowCostLossBob = Number((Number(periodGrossProfitRow?.below_cost_loss || 0)).toFixed(2));
       const periodDisc = Number(periodDiscountRow?.total_discount || 0);
       const periodRef = Number(periodRefundsRow?.total_refunds || 0);
       const periodRetItems = Number(periodRefundsRow?.total_returned_items || 0);
@@ -11495,6 +11755,33 @@ DIRECTIVAS CRÍTICAS:
       const avgTicket = totalTx > 0 ? totalSales / totalTx : 0;
       const avgItemsPerTicket = totalTx > 0 ? totalItems / totalTx : 0;
       const profitMarginPct = totalSales > 0 ? (totalProfit / totalSales) * 100 : 0;
+
+      // Detailed diagnostic list of items sold below system cost in the selected period
+      const belowCostItems = db.prepare(`
+        SELECT 
+          s.id as sale_id,
+          s.created_at,
+          COALESCE(u.username, 'Cajero') as seller_name,
+          si.product_id,
+          COALESCE(p.sku, si.product_sku_snapshot, '') as sku,
+          COALESCE(p.name, si.product_name_snapshot, 'Producto') as product_name,
+          si.quantity,
+          ROUND(CASE WHEN s.currency='USD' THEN si.price * s.exchange_rate ELSE si.price END, 2) as unit_price_bob,
+          ROUND(COALESCE(NULLIF(si.cost, 0), p.price_cost, 0), 2) as unit_cost_usd,
+          ROUND(COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate, 2) as unit_cost_bob,
+          ROUND(COALESCE(p.price_unit, 0) * s.exchange_rate, 2) as catalog_unit_bob,
+          s.exchange_rate,
+          ROUND((CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity, 2) as loss_bob
+        FROM sale_items si
+        JOIN sales s ON s.id = si.sale_id
+        LEFT JOIN products p ON p.id = si.product_id
+        LEFT JOIN users u ON u.id = s.user_id
+        ${currentWhere.whereSql ? currentWhere.whereSql + ' AND ' : 'WHERE '}
+          COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0
+          AND (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) < -0.01
+        ORDER BY loss_bob ASC
+        LIMIT 25
+      `).all(...currentWhere.params);
 
       // 3. Compute Previous Period for Growth Comparative
       let prevPeriodSales = 0;
@@ -11530,13 +11817,14 @@ DIRECTIVAS CRÍTICAS:
         const prevGrossRow = db.prepare(`
           SELECT COALESCE(SUM(
             CASE 
-              WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                (CASE WHEN s.currency='USD' THEN (si.price - si.cost) * s.exchange_rate ELSE si.price - (si.cost * s.exchange_rate) END) * si.quantity
+              WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
               ELSE 0 
             END
           ), 0) as gross_profit
           FROM sale_items si
           JOIN sales s ON s.id = si.sale_id
+          LEFT JOIN products p ON p.id = si.product_id
           ${prevWhere.whereSql}
         `).get(...prevWhere.params) as any;
 
@@ -11552,14 +11840,15 @@ DIRECTIVAS CRÍTICAS:
             COALESCE(SUM(CASE WHEN s.currency='USD' THEN sr.refund_amount * s.exchange_rate ELSE sr.refund_amount END), 0) as total_refunds,
             COALESCE(SUM(
               CASE 
-                WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                  (CASE WHEN s.currency='USD' THEN si.cost * s.exchange_rate ELSE si.cost * s.exchange_rate END) * sr.quantity
+                WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                  (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) * sr.quantity
                 ELSE 0 
               END
             ), 0) as total_returned_costs
           FROM sale_returns sr
           JOIN sale_items si ON si.id = sr.sale_item_id
           JOIN sales s ON s.id = sr.sale_id
+          LEFT JOIN products p ON p.id = si.product_id
           ${prevReturnsWhere.whereSql}
         `).get(...prevReturnsWhere.params) as any;
 
@@ -11573,7 +11862,7 @@ DIRECTIVAS CRÍTICAS:
         prevPeriodTx = Number(prevSalesRow?.total_tx || 0);
 
         growthSalesPct = prevPeriodSales > 0 ? ((totalSales - prevPeriodSales) / prevPeriodSales) * 100 : (totalSales > 0 ? 100 : 0);
-        growthProfitPct = prevPeriodProfit > 0 ? ((totalProfit - prevPeriodProfit) / prevPeriodProfit) * 100 : (totalProfit > 0 ? 100 : 0);
+        growthProfitPct = prevPeriodProfit !== 0 ? ((totalProfit - prevPeriodProfit) / Math.abs(prevPeriodProfit)) * 100 : (totalProfit > 0 ? 100 : (totalProfit < 0 ? -100 : 0));
         growthTxPct = prevPeriodTx > 0 ? ((totalTx - prevPeriodTx) / prevPeriodTx) * 100 : (totalTx > 0 ? 100 : 0);
       }
 
@@ -11583,8 +11872,8 @@ DIRECTIVAS CRÍTICAS:
         SELECT p.id, p.name, p.sku, SUM(si.quantity) as total_qty, 
                SUM(CASE WHEN s.currency='USD' THEN si.quantity * si.price * s.exchange_rate ELSE si.quantity * si.price END) as total_revenue,
                SUM(CASE 
-                 WHEN si.cost IS NOT NULL AND si.cost > 0 THEN 
-                   (CASE WHEN s.currency='USD' THEN (si.price - si.cost) * s.exchange_rate ELSE si.price - (si.cost * s.exchange_rate) END) * si.quantity
+                 WHEN COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) > 0 THEN 
+                   (CASE WHEN s.currency='USD' THEN (si.price - COALESCE(NULLIF(si.cost, 0), p.price_cost, 0)) * s.exchange_rate ELSE si.price - (COALESCE(NULLIF(si.cost, 0), p.price_cost, 0) * s.exchange_rate) END) * si.quantity
                  ELSE 0 
                END) as total_profit
         FROM sale_items si 
@@ -11804,6 +12093,8 @@ DIRECTIVAS CRÍTICAS:
           grossSales: grossPeriodSales,
           totalRefunds: periodRef,
           totalProfit,
+          positiveItemsProfitBob,
+          belowCostLossBob,
           totalTx,
           totalItems,
           avgTicket,
@@ -11816,6 +12107,7 @@ DIRECTIVAS CRÍTICAS:
           growthProfitPct,
           growthTxPct
         },
+        belowCostItems,
         lowStock,
         topProducts,
         salesTrend,
@@ -11872,6 +12164,9 @@ DIRECTIVAS CRÍTICAS:
   });
 
   app.post("/api/settings/exchange-rate", async (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se puede cambiar el tipo de cambio desde un terminal Kiosco." });
+    }
     const { rate } = req.body;
     const effectiveUser = (req as any).verifiedUser;
     const userRole = effectiveUser ? String(effectiveUser.role || '').toLowerCase() : '';
@@ -11960,6 +12255,16 @@ DIRECTIVAS CRÍTICAS:
 
   app.get("/api/settings/exchange-rate/audit", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+      }
+      const verifiedUser = (req as any).verifiedUser;
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && !userPerms.admin_settings && !userPerms.view_audit) {
+        return res.status(403).json({ error: "No tienes autorización para ver el historial del tipo de cambio." });
+      }
       const audits = db.prepare('SELECT * FROM exchange_rate_audit ORDER BY changed_at DESC').all();
       res.json(audits);
     } catch (e: any) {
@@ -11982,7 +12287,9 @@ DIRECTIVAS CRÍTICAS:
   app.post("/api/settings/kiosk", (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
-      if (!verifiedUser || (verifiedUser.role !== 'admin' && verifiedUser.role !== 'propietario')) {
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      if (!isAdmin) {
         return res.status(403).json({ 
           error: "Acceso denegado: solo un administrador o propietario puede modificar el Modo Kiosco." 
         });
@@ -11991,6 +12298,13 @@ DIRECTIVAS CRÍTICAS:
       const { kiosk_mode } = req.body;
       const oldRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('kiosk_mode') as any;
       const oldKioskMode = oldRow && oldRow.value === 'true' ? true : false;
+
+      // Require verified supervisor unlock token to disable Kiosk Mode when currently locked globally
+      if (oldKioskMode && !kiosk_mode && !hasValidSupervisorToken(req)) {
+        return res.status(403).json({
+          error: "Se requiere autorización de supervisor (desbloqueo con contraseña) para desactivar el Modo Kiosco."
+        });
+      }
 
       db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('kiosk_mode', kiosk_mode ? 'true' : 'false');
       
@@ -12057,6 +12371,9 @@ DIRECTIVAS CRÍTICAS:
 
   app.post("/api/settings/receipt", (req, res) => {
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite modificar la plantilla de recibos desde Kiosco." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       if (!verifiedUser) {
         return res.status(401).json({ error: "Sesión requerida." });
@@ -12084,8 +12401,9 @@ DIRECTIVAS CRÍTICAS:
   app.get("/api/cajas/status", (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
 
       let users: any[] = [];
       if (isAdmin) {
@@ -12122,12 +12440,13 @@ DIRECTIVAS CRÍTICAS:
     if (!verifiedUser) {
       return res.status(401).json({ error: "Sesión requerida." });
     }
+    const isKioskReq = isKioskLockedRequest(req);
     const requestingUserId = Number(verifiedUser.id);
     const targetUserId = Number(userId);
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
     
-    // A cashier can only see their own cash sales
+    // A cashier (or any Kiosk terminal) can only see their own cash sales
     if (!isAdmin && requestingUserId !== targetUserId) {
       return res.status(403).json({ error: "No tienes autorización para ver las ventas de otra caja." });
     }
@@ -12142,7 +12461,7 @@ DIRECTIVAS CRÍTICAS:
       `).all(targetUserId) as any[];
 
       const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
-      const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
+      const canViewCosts = !isKioskReq && (isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports);
 
       for (const sale of sales) {
         if (canViewCosts) {
@@ -12153,7 +12472,7 @@ DIRECTIVAS CRÍTICAS:
             WHERE si.sale_id = ?
           `).all(sale.id);
         } else {
-          // Omit si.cost for non-admin cashiers
+          // Omit si.cost for non-admin cashiers and Kiosk terminals
           sale.items = db.prepare(`
             SELECT si.id, si.sale_id, si.product_id, si.quantity, si.price, si.product_name_snapshot, si.product_sku_snapshot, p.name as product_name, p.sku, p.category
             FROM sale_items si
@@ -12169,6 +12488,9 @@ DIRECTIVAS CRÍTICAS:
   });
 
   app.post("/api/cajas/:userId/close", (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: solo un supervisor desbloqueado puede cerrar cajas." });
+    }
     const { userId } = req.params;
     const { observation } = req.body;
     const verifiedUser = (req as any).verifiedUser;
@@ -12214,8 +12536,9 @@ DIRECTIVAS CRÍTICAS:
   app.get("/api/cajas/cierres", (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
       let cierres: any[] = [];
       if (isAdmin) {
         cierres = db.prepare('SELECT * FROM caja_cierres ORDER BY closed_at DESC').all() as any[];
@@ -12234,10 +12557,11 @@ DIRECTIVAS CRÍTICAS:
     const { id } = req.params;
     try {
       const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-      const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices;
+      const canViewCosts = !isKioskReq && (isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices);
 
       const cierreRow = db.prepare('SELECT user_id FROM caja_cierres WHERE id = ?').get(id) as any;
       if (cierreRow && !isAdmin && verifiedUser && Number(cierreRow.user_id) !== Number(verifiedUser.id)) {
@@ -13375,9 +13699,10 @@ DIRECTIVAS CRÍTICAS:
       if (!verifiedUser) {
         return res.status(401).json({ error: "Sesión requerida." });
       }
+      const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser.role || '').toLowerCase();
       const userId = Number(verifiedUser.id);
-      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
 
       // Trigger self-healing first!
       if (!isAdmin) {
@@ -13464,9 +13789,10 @@ DIRECTIVAS CRÍTICAS:
       if (!verifiedUser) {
         return res.status(401).json({ error: "Sesión requerida." });
       }
+      const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser.role || '').toLowerCase();
       const userId = Number(verifiedUser.id);
-      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
 
       if (!isAdmin && userId !== sellerId) {
         return res.status(403).json({ error: "No tienes autorización para ver los movimientos de caja de otros vendedores." });
@@ -13490,6 +13816,9 @@ DIRECTIVAS CRÍTICAS:
 
   // Liquidar/Cerrar periodo de acumulación y reiniciar caja del vendedor a cero (Exclusivo Propietario / Administrador)
   app.post("/api/cash-accounts/:sellerId/settle", (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se puede liquidar ni resetear cajas desde Kiosco." });
+    }
     const sellerId = Number(req.params.sellerId);
     const { delivered_amount, notes } = req.body;
     
@@ -13635,6 +13964,9 @@ DIRECTIVAS CRÍTICAS:
 
   // Verificación activa y sincronización inmediata con Cloud Firestore (Exclusivo Propietario / Administrador)
   app.post("/api/sync/verify-and-push", async (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+    }
     const verifiedUser = (req as any).verifiedUser;
     if (!verifiedUser) {
       return res.status(401).json({ error: "Sesión requerida." });
@@ -13681,9 +14013,13 @@ DIRECTIVAS CRÍTICAS:
   app.get("/api/cash-settlements", (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
-      const uRole = String(verifiedUser?.role || req.headers['x-user-role'] || req.query.user_role || '').toLowerCase();
-      const isAdmin = verifiedUser ? (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)) : (['admin', 'administrador', 'propietario'].includes(uRole));
-      const userId = Number(verifiedUser?.id || req.headers['x-user-id'] || req.query.user_id || 0);
+      if (!verifiedUser) {
+        return res.status(401).json({ error: "Sesión requerida." });
+      }
+      const isKioskReq = isKioskLockedRequest(req);
+      const uRole = String(verifiedUser.role || '').toLowerCase();
+      const isAdmin = !isKioskReq && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+      const userId = Number(verifiedUser.id || 0);
 
       let settlements;
       if (!isAdmin) {
@@ -13706,8 +14042,9 @@ DIRECTIVAS CRÍTICAS:
     if (!verifiedUser) {
       return res.status(401).json({ error: "No autorizado. Se requiere sesión verificada." });
     }
+    const isKioskReq = isKioskLockedRequest(req);
     const userRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskReq && (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(verifiedUser));
     if (!isAdmin && Number(verifiedUser.id) !== sellerId) {
       return res.status(403).json({ error: "No tienes autorización para realizar ajustes en la cuenta de caja de otro vendedor." });
     }

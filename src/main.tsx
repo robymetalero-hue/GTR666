@@ -139,6 +139,12 @@ const patchedFetch = async function (input: RequestInfo | URL, init?: RequestIni
       }
     }
 
+    // Attach short-lived in-memory supervisor unlock token (never persisted to localStorage)
+    const supervisorToken = typeof window !== 'undefined' ? (window as any).__gtrSupervisorToken : null;
+    if (supervisorToken && !headersObj['x-supervisor-token']) {
+      headersObj['x-supervisor-token'] = String(supervisorToken);
+    }
+
     // Propagate strict Kiosk Lock state to server so Kiosk terminals can never alter inventory stock or approve counts
     if (!headersObj['x-kiosk-locked'] && !url.includes('/api/auth/verify-supervisor')) {
       const runtimeKioskLocked = typeof window !== 'undefined' && (window as any).__gtrIsKioskLocked !== undefined

@@ -297,8 +297,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, []);
 
     const relockKiosk = useCallback(() => {
+        if (typeof window !== 'undefined') {
+            (window as any).__gtrSupervisorToken = null;
+            (window as any).__gtrSupervisorUnlocked = false;
+            (window as any).__gtrIsKioskLocked = true;
+        }
         setIsSupervisorUnlocked(false);
         setSupervisorInfo(null);
+        // Strip any in-memory product cost values immediately when relocking into Kiosk Mode
+        setProducts(prev => prev.map(p => ({ ...p, price_cost: undefined as any })));
     }, []);
 
     const requestSupervisorAuth = useCallback((actionLabel: string, onAuthorized: () => void) => {
@@ -1239,6 +1246,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 setIsInitializing(false);
             });
         } else {
+            if (typeof window !== 'undefined') {
+                (window as any).__gtrSupervisorToken = null;
+                (window as any).__gtrSupervisorUnlocked = false;
+            }
+            setIsSupervisorUnlocked(false);
+            setSupervisorInfo(null);
             fetchKioskMode().catch(() => {});
             setIsInitializing(false);
         }
@@ -2377,18 +2390,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setKioskMode: async (k) => { 
                 try {
                     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('auth_token') : null;
+                    const supToken = typeof window !== 'undefined' ? (window as any).__gtrSupervisorToken : null;
                     const headers: Record<string, string> = {
                         'Content-Type': 'application/json',
                         'x-kiosk-locked': 'false'
                     };
                     if (token) headers['Authorization'] = `Bearer ${token}`;
-                    await fetch('/api/settings/kiosk', {
+                    if (supToken) headers['x-supervisor-token'] = String(supToken);
+                    const res = await fetch('/api/settings/kiosk', {
                         method: 'POST',
                         headers,
                         body: JSON.stringify({ kiosk_mode: k })
                     });
+                    if (!res.ok) {
+                        const errData = await res.json().catch(() => ({}));
+                        showNotification(errData.error || 'No autorizado para modificar el Modo Kiosco.', 'error');
+                        return;
+                    }
                 } catch (e) {
                     console.error("Error saving kiosk mode to server", e);
+                    showNotification('No se pudo conectar con el servidor para cambiar el Modo Kiosco.', 'error');
+                    return;
                 }
                 setKioskMode(k); 
                 localStorage.setItem('kioskMode', String(k)); 
@@ -2396,9 +2418,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     setIsSupervisorUnlocked(false);
                     setSupervisorInfo(null);
                     if (typeof window !== 'undefined') {
+                        (window as any).__gtrSupervisorToken = null;
                         (window as any).__gtrIsKioskLocked = true;
                         (window as any).__gtrSupervisorUnlocked = false;
                     }
+                    setProducts(prev => prev.map(p => ({ ...p, price_cost: undefined as any })));
+                } else {
+                    fetchProducts().catch(() => {});
                 }
             },
             isKioskLocked,

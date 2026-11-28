@@ -1975,6 +1975,10 @@ export default function POS() {
                     }
                 } else {
                     const errData = await res.json();
+                    if (res.status === 400 || res.status === 403) {
+                        delete tabOpIdMapRef.current[activeTabId];
+                        setClientOperationId("");
+                    }
                     triggerVibrate([150, 100, 150]);
                     showNotification(`Error: ${errData.error}`, "error");
                 }
@@ -2693,6 +2697,11 @@ export default function POS() {
                                                         </span>
                                                     )}
                                                 </div>
+                                                {Number(item.price_cost) > 0 && activePriceBs < (Number(item.price_cost) * (exchangeRate || 6.96)) - 0.05 && (
+                                                    <span className="mt-0.5 inline-block text-[8px] font-black text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-1 py-0.5 leading-tight">
+                                                        ⚠️ Bajo costo (Costo: Bs. {(Number(item.price_cost) * (exchangeRate || 6.96)).toFixed(2)})
+                                                    </span>
+                                                )}
                                                 
                                                 {/* USD approximation indicator underneath */}
                                                 <span className="text-[7.5px] text-slate-400 dark:text-slate-500 font-mono block mt-0.5 ml-4">

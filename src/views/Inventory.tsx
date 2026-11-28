@@ -2,7 +2,7 @@ import { filterAndRankProducts } from "../lib/searchUtils";
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { normalizeProductName } from '../utils/productUtils';
 import { useAppContext } from '../context/AppContext';
-import { hasPermission } from '../utils/permissions';
+import { hasPermission, isAdminUser } from '../utils/permissions';
 import { safeDispatchEvent } from '../utils/events';
 import { Plus, Edit, Trash2, ShieldAlert, AlertTriangle, Check, X, Tag, ShoppingBag, Eye, RefreshCw, Camera, ChevronDown, ChevronRight, Maximize2, Search, History, Sparkles, ArrowUpRight, Download, ArrowDownLeft, Clock, User, ClipboardCheck, FileSpreadsheet, DollarSign, Loader2, Layers, FolderPlus, Sliders } from 'lucide-react';
 import { Product } from '../types';
@@ -982,6 +982,7 @@ export default function Inventory() {
     const [stockInQuantity, setStockInQuantity] = useState<number | "">("");
     const [keepSameCost, setKeepSameCost] = useState(true);
     const [newCostPrice, setNewCostPrice] = useState<number | "">("");
+    const [newCostCurrency, setNewCostCurrency] = useState<'USD' | 'BOB'>('USD');
     const [isSubmittingStockIn, setIsSubmittingStockIn] = useState(false);
     const [arrivalHistory, setArrivalHistory] = useState<any[]>([]);
     const [activeModalTab, setActiveModalTab] = useState<'form' | 'history'>('form');
@@ -1030,7 +1031,7 @@ export default function Inventory() {
 
     useEffect(() => {
         stockInOpIdRef.current = '';
-    }, [selectedProductForStockIn?.id, stockInQuantity, keepSameCost, newCostPrice]);
+    }, [selectedProductForStockIn?.id, stockInQuantity, keepSameCost, newCostPrice, newCostCurrency]);
 
     const handleSaveStockIn = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -1041,9 +1042,11 @@ export default function Inventory() {
         if (isSubmittingStockIn) return;
 
         setIsSubmittingStockIn(true);
+        const rawEnteredCost = Number(newCostPrice || 0);
+        const rateSafe = exchangeRate > 0 ? exchangeRate : 6.96;
         const finalCost = keepSameCost 
             ? (selectedProductForStockIn.price_cost || 0) 
-            : Number(newCostPrice || 0);
+            : (newCostCurrency === 'BOB' ? Number((rawEnteredCost / rateSafe).toFixed(4)) : rawEnteredCost);
 
         if (!stockInOpIdRef.current) {
             stockInOpIdRef.current = `arrival_${selectedProductForStockIn.id}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -1082,6 +1085,7 @@ export default function Inventory() {
                 setStockInQuantity("");
                 setKeepSameCost(true);
                 setNewCostPrice("");
+                setNewCostCurrency('USD');
                 
                 // Refresh records immediately
                 try {
@@ -2681,7 +2685,11 @@ export default function Inventory() {
                                                                 </div>
                                                                 <div className="text-right flex flex-col">
                                                                     <span className="text-[10px] font-extrabold text-indigo-600 dark:text-indigo-400">Stock: {p.stock} pz</span>
-                                                                    {user?.role === 'admin' && <span className="text-[9px] text-slate-400 font-bold">Costo: Bs. {p.price_cost || 0}</span>}
+                                                                    {(isAdminUser(user) || hasPermission(user, 'view_costs')) && (
+                                                                        <span className="text-[9px] text-slate-400 font-bold">
+                                                                            Costo: ${(Number(p.price_cost) || 0).toFixed(2)} USD ({roundBs((Number(p.price_cost) || 0) * exchangeRate).toFixed(2)} Bs)
+                                                                        </span>
+                                                                    )}
                                                                 </div>
                                                             </button>
                                                         ));
@@ -2719,10 +2727,11 @@ export default function Inventory() {
                                                     <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Histórico actual</span>
                                                     <span className="text-xs font-mono font-black text-slate-700 dark:text-slate-300">{selectedProductForStockIn.stock} pz</span>
                                                 </div>
-                                                {user?.role === 'admin' && (
+                                                {(isAdminUser(user) || hasPermission(user, 'view_costs')) && (
                                                     <div className="flex flex-col text-right">
                                                         <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Costo actual</span>
-                                                        <span className="text-xs font-mono font-black text-indigo-600 dark:text-indigo-400">Bs. {(Number(selectedProductForStockIn.price_cost) || 0).toFixed(2)}</span>
+                                                        <span className="text-xs font-mono font-black text-indigo-600 dark:text-indigo-400">${(Number(selectedProductForStockIn.price_cost) || 0).toFixed(2)} USD</span>
+                                                        <span className="text-[9px] font-mono text-slate-400">~ Bs. {roundBs((Number(selectedProductForStockIn.price_cost) || 0) * exchangeRate).toFixed(2)}</span>
                                                     </div>
                                                 )}
                                             </div>
@@ -2785,19 +2794,54 @@ export default function Inventory() {
                                         {/* New price cost insertion input if selected */}
                                         {!keepSameCost && selectedProductForStockIn && (
                                             <div className="flex flex-col gap-1.5 animate-in slide-in-from-top-1.5 font-semibold">
-                                                <label className="text-[9px] font-extrabold uppercase tracking-widest text-indigo-500">Nuevo Costo de Llegada/Compra (por Unidad en Bs.) *</label>
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <label className="text-[9px] font-extrabold uppercase tracking-widest text-indigo-500">
+                                                        Nuevo Costo Unitario ({newCostCurrency === 'USD' ? 'en $ USD' : 'en Bs.'}) *
+                                                    </label>
+                                                    <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-800">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setNewCostCurrency('USD')}
+                                                            className={`px-2 py-0.5 rounded-md text-[9.5px] font-black transition cursor-pointer ${
+                                                                newCostCurrency === 'USD'
+                                                                    ? 'bg-indigo-600 text-white'
+                                                                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                                                            }`}
+                                                        >
+                                                            $ USD
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setNewCostCurrency('BOB')}
+                                                            className={`px-2 py-0.5 rounded-md text-[9.5px] font-black transition cursor-pointer ${
+                                                                newCostCurrency === 'BOB'
+                                                                    ? 'bg-indigo-600 text-white'
+                                                                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                                                            }`}
+                                                        >
+                                                            Bs.
+                                                        </button>
+                                                    </div>
+                                                </div>
                                                 <input 
                                                     type="number" 
                                                     step="0.01"
                                                     min="0.01"
                                                     required
                                                     className="p-2.5 border border-indigo-500/45 dark:border-indigo-900 rounded-xl dark:bg-[#070b13] text-xs font-mono font-bold focus:outline-none focus:border-indigo-600 text-indigo-600 dark:text-indigo-300 h-10"
-                                                    placeholder="Ej: 14.50"
+                                                    placeholder={newCostCurrency === 'USD' ? "Ej: 2.50 (en dólares)" : "Ej: 31.50 (en bolivianos)"}
                                                     value={newCostPrice}
                                                     onFocus={e => e.target.select()}
                                                     onClick={e => (e.target as HTMLInputElement).select()}
                                                     onChange={e => setNewCostPrice(e.target.value === "" ? "" : Number(e.target.value))}
                                                 />
+                                                {Number(newCostPrice) > 0 && (
+                                                    <span className="text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 pl-1">
+                                                        {newCostCurrency === 'USD'
+                                                            ? `Se guardará $${Number(newCostPrice).toFixed(2)} USD (~ Bs. ${roundBs(Number(newCostPrice) * exchangeRate).toFixed(2)} a T.C. ${exchangeRate})`
+                                                            : `Se convertirá y guardará como $${(Number(newCostPrice) / (exchangeRate || 6.96)).toFixed(2)} USD (T.C. ${exchangeRate})`}
+                                                    </span>
+                                                )}
                                             </div>
                                         )}
 
@@ -2835,7 +2879,11 @@ export default function Inventory() {
                                                     </div>
                                                     <div className="text-right flex flex-col">
                                                         <span className="font-black text-emerald-600 dark:text-emerald-400">+{arr.quantity} pz</span>
-                                                        <span className="text-[10px] text-slate-400 font-bold mt-0.5">Costo lote: Bs. {Number(arr.arrival_price).toFixed(2)}</span>
+                                                        {(isAdminUser(user) || hasPermission(user, 'view_costs')) && (
+                                                            <span className="text-[10px] text-slate-400 font-bold mt-0.5">
+                                                                Costo: ${Number(arr.arrival_price).toFixed(2)} USD (~ Bs. {roundBs(Number(arr.arrival_price) * exchangeRate).toFixed(2)})
+                                                            </span>
+                                                        )}
                                                     </div>
                                                 </div>
                                             ))}
@@ -3016,7 +3064,7 @@ export default function Inventory() {
                                     <span className="text-[10px] font-bold text-slate-400 pl-1">~ {roundBs(Number(priceBulk) * exchangeRate).toFixed(2)} Bs.</span>
                                 </div>
 
-                                {user?.role === 'admin' && (
+                                {(isAdminUser(user) || hasPermission(user, 'view_costs')) && (
                                     <div className="flex flex-col gap-1.5">
                                         <label className="text-[9px] font-extrabold uppercase tracking-widest text-slate-400">Precio de Costo ($)</label>
                                         <input 

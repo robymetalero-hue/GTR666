@@ -1084,12 +1084,20 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
       const deletedSnap = await getDocs(collection(firestore, getCollectionName('deleted_records'))).catch(() => null);
       if (deletedSnap && !deletedSnap.empty) {
         const insDelRemote = db.prepare("INSERT OR IGNORE INTO deleted_records (table_name, record_id, deleted_at) VALUES (?, ?, ?)");
+        const purgeAllowedTables = new Set(['sales', 'sale_items', 'cash_movements', 'inventory_audit_logs', 'processed_operations']);
         const nowIso = getBoliviaISOString();
         db.transaction(() => {
           for (const dSnap of deletedSnap.docs) {
             const d = dSnap.data();
             if (d && d.table_name && d.record_id !== undefined) {
-              insDelRemote.run(String(d.table_name), String(d.record_id), d.deleted_at || nowIso);
+              const tName = String(d.table_name);
+              const rId = String(d.record_id);
+              insDelRemote.run(tName, rId, d.deleted_at || nowIso);
+              if (purgeAllowedTables.has(tName)) {
+                try {
+                  db.prepare(`DELETE FROM ${tName} WHERE CAST(id AS TEXT) = ?`).run(rId);
+                } catch (_) {}
+              }
             }
           }
         })();

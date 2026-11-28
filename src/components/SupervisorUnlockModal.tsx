@@ -5,7 +5,7 @@ import { ShieldCheck, KeyRound, Lock, Eye, EyeOff, X, AlertCircle, Loader2 } fro
 interface SupervisorUnlockModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onSuccess: (supervisor: { id: number; username: string; role: string }) => void;
+    onSuccess: (supervisor: { id: number; username: string; role: string }, supervisorToken?: string) => void;
     actionLabel?: string | null;
 }
 
@@ -61,31 +61,9 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
 
             setPassword('');
             setUsername('');
-            onSuccess(data.supervisor);
+            onSuccess(data.supervisor, data.supervisorToken);
             onClose();
-        } catch (err: any) {
-            // Offline fallback: verify against cached_users in localStorage if network is down
-            try {
-                const cachedUsersRaw = localStorage.getItem('cached_users');
-                if (cachedUsersRaw) {
-                    const cachedUsers = JSON.parse(cachedUsersRaw);
-                    if (Array.isArray(cachedUsers)) {
-                        const matched = cachedUsers.find((u: any) => {
-                            const role = String(u.role || '').toLowerCase();
-                            const isAdmin = role === 'admin' || role === 'administrador' || role === 'propietario' || u.username?.toLowerCase() === 'admin';
-                            const userMatch = !username.trim() || u.username?.toLowerCase() === username.trim().toLowerCase();
-                            return isAdmin && userMatch && u.password === password.trim();
-                        });
-                        if (matched) {
-                            setPassword('');
-                            setUsername('');
-                            onSuccess({ id: matched.id, username: matched.username, role: matched.role });
-                            onClose();
-                            return;
-                        }
-                    }
-                }
-            } catch (_) {}
+        } catch (_err: any) {
             setErrorMessage('No se pudo verificar las credenciales con el servidor. Revisa tu conexión.');
         } finally {
             setIsLoading(false);

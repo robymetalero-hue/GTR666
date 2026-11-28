@@ -2026,13 +2026,21 @@ function AppLayout() {
                     setIsSupervisorModalOpen(false);
                     setSupervisorPendingAction(null);
                 }}
-                onSuccess={(sup) => {
+                onSuccess={(sup, supToken) => {
+                    if (typeof window !== 'undefined') {
+                        (window as any).__gtrSupervisorToken = supToken || null;
+                        (window as any).__gtrSupervisorUnlocked = true;
+                        (window as any).__gtrIsKioskLocked = false;
+                    }
                     setIsSupervisorUnlocked(true);
                     setSupervisorInfo(sup);
                     const pendingCb = supervisorPendingAction?.callback;
                     setSupervisorPendingAction(null);
                     if (pendingCb) {
                         pendingCb();
+                    }
+                    if (typeof fetchProducts === 'function') {
+                        fetchProducts().catch(() => {});
                     }
                     if (showNotification) {
                         showNotification(`Terminal desbloqueada por supervisor ${sup.username} (${sup.role}).`, 'success');
