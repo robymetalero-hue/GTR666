@@ -14,7 +14,7 @@ import DateRangePicker, { DateRange } from '../components/DateRangePicker';
 import ThreeDHourlySalesChart from '../components/ThreeDHourlySalesChart';
 import { useElasticScroll } from '../utils/touchScroll';
 import { calculateDynamicTicketHeight, drawTicketItem } from '../utils/ticketFormatter';
-import { printThermalTicket } from '../utils/thermalPrint';
+import { buildHistoricalThermalTicketData, printThermalTicket } from '../utils/thermalPrint';
 import { 
     ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip as RechartsTooltip, 
     PieChart as RechartsPieChart, Pie, Cell, BarChart, Bar, Legend as RechartsLegend
@@ -923,42 +923,15 @@ export function HistorialVentasView() {
     // Direct thermal reprint via PC driver
     const handleReprintThermal = async (sale: any, items: any[]) => {
         if (!sale) return;
-        const currency: 'BOB' | 'USD' = sale.currency === 'USD' ? 'USD' : 'BOB';
-        const discountVal = Number(sale.discount || 0);
-        const finalTotal = Number(sale.total || 0);
-        const ok = await printThermalTicket(
-            {
-                saleId: sale.id,
-                date: sale.created_at || Date.now(),
-                cashier: sale.user_name || 'Cajero',
-                clientName: sale.client_name || undefined,
-                clientPhone: sale.client_phone || undefined,
-                notes: sale.notes || undefined,
-                currency,
-                items: (items || []).map((it: any) => {
-                    const qty = Number(it.quantity || 0);
-                    const unitPrice = Number(it.price || 0);
-                    return {
-                        name: it.product_name || 'Producto',
-                        quantity: qty,
-                        unitPrice,
-                        subtotal: qty * unitPrice,
-                        sku: it.product_sku || undefined,
-                    };
-                }),
-                subtotal: finalTotal + discountVal,
-                discount: discountVal,
-                total: finalTotal,
-                paymentMethod: sale.payment_method || 'Efectivo',
-                splitPayment: sale.split_payment,
-                isReprint: true,
-            },
-            receiptTemplate
-        );
+        const ticketData = buildHistoricalThermalTicketData(sale, items, { isReprint: true });
+        const ok = await printThermalTicket(ticketData, receiptTemplate);
         if (ok) {
-            showNotification(`✓ Reimprimiendo ticket #${sale.id} en impresora térmica.`, 'success');
+            const missingNote = ticketData.missingFields && ticketData.missingFields.length > 0
+                ? ` Faltan datos históricos: ${ticketData.missingFields.join(', ')}.`
+                : '';
+            showNotification(`Se abrió el diálogo de impresión.${missingNote}`, 'info');
         } else {
-            showNotification('No se pudo abrir la orden de impresión térmica.', 'error');
+            showNotification('No se pudo abrir el diálogo de impresión. Puedes reintentar o descargar el PDF.', 'error');
         }
     };
 

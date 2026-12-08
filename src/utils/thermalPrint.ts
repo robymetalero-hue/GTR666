@@ -1,34 +1,37 @@
 import type { ReceiptTemplate } from '../types';
 
+export type TicketCurrency = 'BOB' | 'USD' | 'UNSPECIFIED';
+
 export interface ThermalTicketItem {
     name: string;
     quantity: number;
-    unitPrice: number;
-    subtotal: number;
+    unitPrice: number | null;
+    subtotal: number | null;
     sku?: string;
 }
 
 export interface ThermalTicketData {
-    saleId?: number | string;
-    date?: string | Date;
-    cashier?: string;
-    clientName?: string;
-    clientPhone?: string;
-    destination?: string;
-    notes?: string;
-    currency: 'BOB' | 'USD';
+    saleId?: number | string | null;
+    date?: string | Date | null;
+    cashier?: string | null;
+    clientName?: string | null;
+    clientPhone?: string | null;
+    destination?: string | null;
+    notes?: string | null;
+    currency?: TicketCurrency | string | null;
     items: ThermalTicketItem[];
-    subtotal: number;
-    discount?: number;
-    pointsRedeemed?: number;
-    pointsEarned?: number;
-    pointsBalance?: number;
-    total: number;
-    paymentMethod?: string;
-    splitPayment?: { cash_amount: number; qr_amount: number };
-    cashReceived?: number;
-    changeAmount?: number;
+    subtotal?: number | null;
+    discount?: number | null;
+    pointsRedeemed?: number | null;
+    pointsEarned?: number | null;
+    pointsBalance?: number | null;
+    total?: number | null;
+    paymentMethod?: string | null;
+    splitPayment?: { cash_amount: number; qr_amount: number } | null;
+    cashReceived?: number | null;
+    changeAmount?: number | null;
     isReprint?: boolean;
+    missingFields?: string[];
 }
 
 const DEFAULT_TEMPLATE: ReceiptTemplate = {
@@ -50,6 +53,24 @@ const DEFAULT_TEMPLATE: ReceiptTemplate = {
     logoImage: null,
 };
 
+function isFiniteNumber(val: unknown): val is number {
+    return typeof val === 'number' && Number.isFinite(val);
+}
+
+function toFiniteNumber(val: unknown): number | null {
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+}
+
+function normalizeCurrency(raw: unknown): TicketCurrency {
+    if (typeof raw !== 'string') return 'UNSPECIFIED';
+    const upper = raw.trim().toUpperCase();
+    if (upper === 'USD') return 'USD';
+    if (upper === 'BOB' || upper === 'BS') return 'BOB';
+    return 'UNSPECIFIED';
+}
+
 function escapeHtml(raw: unknown): string {
     return String(raw ?? '')
         .replace(/&/g, '&amp;')
@@ -63,9 +84,11 @@ function formatMultilineHtml(raw: string): string {
     return escapeHtml(raw).replace(/\r?\n/g, '<br/>');
 }
 
-function formatMoney(amount: number, currency: 'BOB' | 'USD'): string {
-    const sym = currency === 'USD' ? '$' : 'Bs.';
-    return `${sym} ${Number(amount || 0).toFixed(2)}`;
+function formatMoney(amount: number, currency: TicketCurrency): string {
+    const fixed = Number(amount).toFixed(2);
+    if (currency === 'USD') return `$ ${fixed}`;
+    if (currency === 'BOB') return `Bs. ${fixed}`;
+    return fixed;
 }
 
 function getFontStack(fontFamily?: ReceiptTemplate['fontFamily']): string {
@@ -80,30 +103,148 @@ function getFontStack(fontFamily?: ReceiptTemplate['fontFamily']): string {
     }
 }
 
-function buildBarcodeSvg(seedId: string): string {
-    const pattern = '101100110101110010110110110011101011110011010101';
-    const totalWidth = 144;
-    const step = totalWidth / pattern.length;
-    const bars: string[] = [];
+function parseSplitPaymentFromNotes(notes: unknown): { cash_amount: number; qr_amount: number } | null {
+    if (typeof notes !== 'string' || !notes) return null;
+    const match = notes.match(/\[Pago Mixto:\s*Efectivo\s*(?:Bs\.|\$)\s*([0-9]+(?:\.[0-9]+)?)\s*\+\s*QR\s*(?:Bs\.|\$)\s*([0-9]+(?:\.[0-9]+)?)\]/i);
+    if (!match) return null;
+    const cash = Number(match[1]);
+    const qr = Number(match[2]);
+    if (!Number.isFinite(cash) || !Number.isFinite(qr)) return null;
+    return { cash_amount: cash, qr_amount: qr };
+}
 
-    for (let i = 0; i < pattern.length; i++) {
-        if (pattern[i] === '1') {
-            const w = i % 3 === 0 ? 2.2 : 1.05;
-            const x = (i * step).toFixed(2);
-            bars.push(`<rect x="${x}" y="0" width="${w}" height="18" fill="#000000" />`);
+/**
+ * Construye datos verificables para impresión/reimpresión desde una venta histórica guardada.
+ * No usa precios de catálogo, no usa el tipo de cambio actual y no inventa importes faltantes.
+ */
+export function buildHistoricalThermalTicketData(
+    sale: any,
+    items: any[],
+    options?: { isReprint?: boolean }
+): ThermalTicketData {
+    const missingFields: string[] = [];
+
+    const saleId = sale?.id !== undefined && sale?.id !== null && String(sale.id).trim() !== ''
+        ? sale.id
+        : null;
+    if (saleId === null) {
+        missingFields.push('número de ticket');
+    }
+
+    const rawDate = sale?.created_at ?? sale?.date ?? null;
+    let validDate: string | Date | null = null;
+    if (rawDate !== undefined && rawDate !== null && String(rawDate).trim() !== '') {
+        const parsed = rawDate instanceof Date ? rawDate : new Date(rawDate);
+        if (!isNaN(parsed.getTime())) {
+            validDate = rawDate;
+        }
+    }
+    if (!validDate) {
+        missingFields.push('fecha de venta');
+    }
+
+    const cashier = typeof sale?.user_name === 'string' && sale.user_name.trim() !== ''
+        ? sale.user_name.trim()
+        : null;
+    if (!cashier) {
+        missingFields.push('vendedor');
+    }
+
+    const currency = normalizeCurrency(sale?.currency);
+    if (currency === 'UNSPECIFIED') {
+        missingFields.push('moneda');
+    }
+
+    let allItemsHavePrices = Array.isArray(items) && items.length > 0;
+    const mappedItems: ThermalTicketItem[] = (items || []).map((it: any) => {
+        const qtyNum = toFiniteNumber(it?.quantity);
+        const qty = qtyNum !== null ? qtyNum : 0;
+        const unitPrice = toFiniteNumber(it?.price);
+        if (qtyNum === null || unitPrice === null) {
+            allItemsHavePrices = false;
+        }
+        return {
+            name: String(it?.product_name || it?.name || 'Producto'),
+            quantity: qty,
+            unitPrice,
+            subtotal: qtyNum !== null && unitPrice !== null ? qty * unitPrice : null,
+            sku: it?.sku || it?.product_sku || undefined,
+        };
+    });
+
+    if (mappedItems.length === 0) {
+        missingFields.push('detalle de ítems');
+    } else if (!allItemsHavePrices) {
+        missingFields.push('precio unitario histórico');
+    }
+
+    // Usar subtotal guardado si existe; si no, calcularlo solo desde los ítems históricos guardados (nunca total + descuento)
+    const storedSubtotal = toFiniteNumber(sale?.subtotal);
+    let subtotal: number | null = null;
+    if (storedSubtotal !== null) {
+        subtotal = storedSubtotal;
+    } else if (allItemsHavePrices) {
+        subtotal = mappedItems.reduce((sum, it) => sum + (it.subtotal ?? 0), 0);
+    } else {
+        missingFields.push('subtotal');
+    }
+
+    const discount = toFiniteNumber(sale?.discount);
+    const total = toFiniteNumber(sale?.total);
+    if (total === null) {
+        missingFields.push('total');
+    }
+
+    const paymentMethod = typeof sale?.payment_method === 'string' && sale.payment_method.trim() !== ''
+        ? sale.payment_method.trim()
+        : null;
+    if (!paymentMethod) {
+        missingFields.push('método de pago');
+    }
+
+    let splitPayment: { cash_amount: number; qr_amount: number } | null = null;
+    if (sale?.split_payment && typeof sale.split_payment === 'object') {
+        const cashAmt = toFiniteNumber(sale.split_payment.cash_amount);
+        const qrAmt = toFiniteNumber(sale.split_payment.qr_amount);
+        if (cashAmt !== null && qrAmt !== null) {
+            splitPayment = { cash_amount: cashAmt, qr_amount: qrAmt };
+        }
+    } else if (paymentMethod === 'Mixto') {
+        splitPayment = parseSplitPaymentFromNotes(sale?.notes);
+        if (!splitPayment) {
+            missingFields.push('desglose de pago mixto');
         }
     }
 
-    const safeCode = escapeHtml(`*GTR-${seedId}*`);
-    return `
-        <div class="barcode-wrap">
-            <div class="barcode-caption">SCAN DE AUDITORIA DIGITAL GTR-POS</div>
-            <svg class="barcode-svg" viewBox="0 0 ${totalWidth} 18" width="136" height="18" aria-hidden="true">
-                ${bars.join('')}
-            </svg>
-            <div class="barcode-code">${safeCode}</div>
-        </div>
-    `;
+    const cashReceived = toFiniteNumber(sale?.cash_received);
+    const changeAmount = toFiniteNumber(sale?.change_amount);
+    if ((paymentMethod === 'Efectivo' || paymentMethod === 'Mixto') && cashReceived === null) {
+        missingFields.push('efectivo entregado / cambio');
+    }
+
+    const pointsRedeemed = toFiniteNumber(sale?.redeemed_points);
+
+    return {
+        saleId,
+        date: validDate,
+        cashier,
+        clientName: sale?.client_name || null,
+        clientPhone: sale?.client_phone || null,
+        destination: sale?.destination || null,
+        notes: sale?.notes || null,
+        currency,
+        items: mappedItems,
+        subtotal,
+        discount,
+        pointsRedeemed,
+        total,
+        paymentMethod,
+        splitPayment,
+        cashReceived,
+        changeAmount,
+        isReprint: options?.isReprint ?? true,
+        missingFields,
+    };
 }
 
 export function buildThermalTicketHtml(
@@ -120,16 +261,21 @@ export function buildThermalTicketHtml(
     const fontStack = getFontStack(tpl.fontFamily);
     const bodyPt = Math.max(7, Math.min(11, Number(tpl.fontSizeBody || (is58mm ? 8 : 8.5))));
     const headerPt = Math.max(11, Math.min(18, Number(tpl.fontSizeHeader || 13)));
-    const currSym = data.currency === 'USD' ? '$' : 'Bs.';
-    const currCode = data.currency === 'USD' ? 'USD' : 'BOB';
+    const currencyMode = normalizeCurrency(data.currency);
+    const currLabel = currencyMode === 'USD' ? '$' : (currencyMode === 'BOB' ? 'Bs.' : '');
+    const currCode = currencyMode === 'USD' ? 'USD' : (currencyMode === 'BOB' ? 'BOB' : 'Moneda no registrada');
 
-    const formattedDate = data.date
-        ? new Date(data.date).toLocaleString()
-        : new Date().toLocaleString();
+    let formattedDate: string | null = null;
+    if (data.date !== undefined && data.date !== null && String(data.date).trim() !== '') {
+        const parsedDate = data.date instanceof Date ? data.date : new Date(data.date);
+        if (!isNaN(parsedDate.getTime())) {
+            formattedDate = parsedDate.toLocaleString();
+        }
+    }
 
     const safeSaleId = data.saleId !== undefined && data.saleId !== null && String(data.saleId).trim() !== ''
         ? String(data.saleId).trim()
-        : String(Date.now()).slice(-7);
+        : null;
 
     const logoBlock = tpl.showLogo
         ? `
@@ -143,7 +289,7 @@ export function buildThermalTicketHtml(
         : '';
 
     const reprintBadge = data.isReprint
-        ? `<div class="reprint-badge">COPIA • REIMPRESIÓN</div>`
+        ? `<div class="reprint-badge">COPIA / REIMPRESIÓN</div>`
         : '';
 
     const clientDisplay = data.clientName
@@ -151,14 +297,19 @@ export function buildThermalTicketHtml(
         : '';
 
     const metaLines: string[] = [];
-    if (data.saleId !== undefined && data.saleId !== null) {
-        metaLines.push(`<div class="meta-row"><span class="meta-label">Ticket:</span> #${escapeHtml(safeSaleId)}</div>`);
-    }
+    metaLines.push(
+        `<div class="meta-row meta-bold"><span class="meta-label">Ticket:</span> ${safeSaleId ? `#${escapeHtml(safeSaleId)}` : 'No disponible'}</div>`
+    );
     if (tpl.showDate) {
-        metaLines.push(`<div class="meta-row"><span class="meta-label">Fecha:</span> ${escapeHtml(formattedDate)}</div>`);
+        metaLines.push(
+            `<div class="meta-row"><span class="meta-label">Fecha:</span> ${formattedDate ? escapeHtml(formattedDate) : 'Fecha no disponible'}</div>`
+        );
     }
     if (tpl.showCashier) {
-        metaLines.push(`<div class="meta-row"><span class="meta-label">Atendió:</span> ${escapeHtml(data.cashier || 'Cajero')}</div>`);
+        const cashierText = data.cashier && String(data.cashier).trim() !== ''
+            ? escapeHtml(String(data.cashier).trim())
+            : 'No registrado';
+        metaLines.push(`<div class="meta-row"><span class="meta-label">Atendió:</span> ${cashierText}</div>`);
     }
     if (tpl.showClientInfo && clientDisplay) {
         metaLines.push(`<div class="meta-row meta-bold"><span class="meta-label">Cliente:</span> ${escapeHtml(clientDisplay)}</div>`);
@@ -172,110 +323,154 @@ export function buildThermalTicketHtml(
         );
     }
 
-    const itemsHtml = (data.items || []).map((item) => {
-        const qty = Number(item.quantity || 0);
-        const unitPrice = Number(item.unitPrice || 0);
-        const sub = Number(item.subtotal || qty * unitPrice);
-        const skuHtml = tpl.showItemSKU && item.sku
-            ? `<div class="item-sku">SKU: ${escapeHtml(item.sku)}</div>`
-            : '';
+    const itemsHtml = (data.items || []).length > 0
+        ? (data.items || []).map((item) => {
+            const qty = Number(item.quantity || 0);
+            const unitPrice = toFiniteNumber(item.unitPrice);
+            const sub = toFiniteNumber(item.subtotal) ?? (unitPrice !== null ? qty * unitPrice : null);
+            const unitPriceText = unitPrice !== null ? formatMoney(unitPrice, currencyMode) : 'No registrado';
+            const subText = sub !== null ? formatMoney(sub, currencyMode) : 'No reg.';
 
-        if (is58mm) {
-            return `
-                <div class="item-58">
-                    <div class="item-name-58">${escapeHtml(item.name || 'Producto')}</div>
-                    ${skuHtml}
-                    <div class="item-row-58">
-                        <span>${qty} × ${escapeHtml(formatMoney(unitPrice, data.currency))}</span>
-                        <span class="item-sub">${escapeHtml(formatMoney(sub, data.currency))}</span>
+            if (is58mm) {
+                const skuHtml = tpl.showItemSKU && item.sku
+                    ? `<div class="item-sku">SKU: ${escapeHtml(item.sku)}</div>`
+                    : '';
+                return `
+                    <div class="item-58">
+                        <div class="item-name-58">${escapeHtml(item.name || 'Producto')}</div>
+                        ${skuHtml}
+                        <div class="item-row-58">
+                            <span>${qty} × ${escapeHtml(unitPriceText)}</span>
+                            <span class="item-sub">${escapeHtml(subText)}</span>
+                        </div>
                     </div>
+                `;
+            }
+
+            const detailParts = [`P.U.: ${escapeHtml(unitPriceText)}`];
+            if (tpl.showItemSKU && item.sku) {
+                detailParts.push(`SKU: ${escapeHtml(item.sku)}`);
+            }
+
+            return `
+                <div class="item-80">
+                    <div class="item-qty-80">${qty}x</div>
+                    <div class="item-desc-80">
+                        <div class="item-name-80">${escapeHtml(item.name || 'Producto')}</div>
+                        <div class="item-unit-80">${detailParts.join(' • ')}</div>
+                    </div>
+                    <div class="item-sub-80">${escapeHtml(subText)}</div>
                 </div>
             `;
-        }
+        }).join('')
+        : `<div class="meta-row">Detalle de ítems: No registrado</div>`;
 
-        return `
-            <div class="item-80">
-                <div class="item-qty-80">${qty}x</div>
-                <div class="item-desc-80">
-                    <div class="item-name-80">${escapeHtml(item.name || 'Producto')}</div>
-                    ${skuHtml}
-                </div>
-                <div class="item-sub-80">${escapeHtml(formatMoney(sub, data.currency))}</div>
-            </div>
-        `;
-    }).join('');
-
-    const discountVal = Number(data.discount || 0);
-    const pointsRedeemed = Number(data.pointsRedeemed || 0);
-    const pointsEarned = Number(data.pointsEarned || 0);
+    const subtotalVal = toFiniteNumber(data.subtotal);
+    const discountVal = toFiniteNumber(data.discount);
+    const pointsRedeemed = toFiniteNumber(data.pointsRedeemed);
+    const pointsEarned = toFiniteNumber(data.pointsEarned);
+    const totalVal = toFiniteNumber(data.total);
 
     const totalsRows: string[] = [
-        `<div class="sum-row"><span>Subtotal:</span><span>${escapeHtml(formatMoney(data.subtotal, data.currency))}</span></div>`
+        `<div class="sum-row"><span>Subtotal:</span><span>${subtotalVal !== null ? escapeHtml(formatMoney(subtotalVal, currencyMode)) : 'No registrado'}</span></div>`
     ];
 
-    if (discountVal > 0) {
+    if (discountVal !== null && discountVal > 0) {
         totalsRows.push(
-            `<div class="sum-row sum-bold"><span>Desc:</span><span>-${escapeHtml(formatMoney(discountVal, data.currency))}</span></div>`
+            `<div class="sum-row sum-bold"><span>Desc:</span><span>-${escapeHtml(formatMoney(discountVal, currencyMode))}</span></div>`
         );
     }
-    if (pointsRedeemed > 0) {
+    if (pointsRedeemed !== null && pointsRedeemed > 0) {
         totalsRows.push(
             `<div class="sum-row sum-bold"><span>Canje Puntos:</span><span>-${pointsRedeemed} pts</span></div>`
         );
     }
-    if (pointsEarned > 0) {
+    if (pointsEarned !== null && pointsEarned > 0) {
         totalsRows.push(
             `<div class="sum-row"><span>Puntos Ganados hoy:</span><span class="sum-bold">+${pointsEarned} pts</span></div>`
         );
     }
-    if (typeof data.pointsBalance === 'number') {
+    if (isFiniteNumber(data.pointsBalance)) {
         totalsRows.push(
             `<div class="sum-row small-row"><span>Saldo Total Puntos:</span><span>${Math.max(0, data.pointsBalance)} pts</span></div>`
         );
     }
 
-    const totalFormatted = data.currency === 'USD'
-        ? `$ ${Number(data.total || 0).toFixed(2)} USD`
-        : `Bs. ${Number(data.total || 0).toFixed(2)}`;
+    const totalFormatted = totalVal === null
+        ? 'No registrado'
+        : currencyMode === 'USD'
+            ? `$ ${totalVal.toFixed(2)} USD`
+            : currencyMode === 'BOB'
+                ? `Bs. ${totalVal.toFixed(2)}`
+                : totalVal.toFixed(2);
 
     const paymentRows: string[] = [];
     if (tpl.showPaymentMethod) {
-        const method = data.paymentMethod || 'Efectivo';
+        const method = data.paymentMethod && String(data.paymentMethod).trim() !== ''
+            ? String(data.paymentMethod).trim()
+            : null;
+
         paymentRows.push(
-            `<div class="pay-row">Pago: ${escapeHtml(method)} [${currCode}]</div>`
+            `<div class="pay-row">Pago: ${method ? escapeHtml(method) : 'No registrado'} [${escapeHtml(currCode)}]</div>`
         );
 
-        if (method === 'Mixto' && data.splitPayment) {
-            paymentRows.push(
-                `<div class="sum-row small-row"><span>• Efectivo:</span><span>${currSym} ${Number(data.splitPayment.cash_amount || 0).toFixed(2)}</span></div>`,
-                `<div class="sum-row small-row"><span>• QR / Transf.:</span><span>${currSym} ${Number(data.splitPayment.qr_amount || 0).toFixed(2)}</span></div>`
-            );
+        if (method === 'Mixto') {
+            if (data.splitPayment) {
+                paymentRows.push(
+                    `<div class="sum-row small-row"><span>• Efectivo:</span><span>${escapeHtml(formatMoney(data.splitPayment.cash_amount, currencyMode))}</span></div>`,
+                    `<div class="sum-row small-row"><span>• QR / Transf.:</span><span>${escapeHtml(formatMoney(data.splitPayment.qr_amount, currencyMode))}</span></div>`
+                );
+            } else {
+                paymentRows.push(
+                    `<div class="sum-row small-row"><span>• Desglose Mixto:</span><span>No registrado</span></div>`
+                );
+            }
         }
 
-        if ((method === 'Efectivo' || method === 'Mixto') && typeof data.cashReceived === 'number' && data.cashReceived > 0) {
-            const cashTarget = method === 'Mixto' && data.splitPayment
-                ? Number(data.splitPayment.cash_amount || 0)
-                : Number(data.total || 0);
-            const changeVal = typeof data.changeAmount === 'number'
-                ? Math.max(0, data.changeAmount)
-                : Math.max(0, data.cashReceived - cashTarget);
+        if (method === 'Efectivo' || method === 'Mixto') {
+            const cashReceived = toFiniteNumber(data.cashReceived);
+            if (cashReceived !== null && cashReceived > 0) {
+                const cashTarget = method === 'Mixto' && data.splitPayment
+                    ? Number(data.splitPayment.cash_amount || 0)
+                    : Number(totalVal ?? 0);
+                const recordedChange = toFiniteNumber(data.changeAmount);
+                const changeVal = recordedChange !== null
+                    ? Math.max(0, recordedChange)
+                    : (totalVal !== null || (method === 'Mixto' && data.splitPayment)
+                        ? Math.max(0, cashReceived - cashTarget)
+                        : null);
 
-            paymentRows.push(
-                `<div class="sum-row"><span>Entregado (Efec.):</span><span>${escapeHtml(formatMoney(data.cashReceived, data.currency))}</span></div>`,
-                `<div class="sum-row sum-bold"><span>Cambio:</span><span>${escapeHtml(formatMoney(changeVal, data.currency))}</span></div>`
-            );
+                paymentRows.push(
+                    `<div class="sum-row"><span>Entregado (Efec.):</span><span>${escapeHtml(formatMoney(cashReceived, currencyMode))}</span></div>`,
+                    `<div class="sum-row sum-bold"><span>Cambio:</span><span>${changeVal !== null ? escapeHtml(formatMoney(changeVal, currencyMode)) : 'No registrado'}</span></div>`
+                );
+            } else if (data.isReprint && cashReceived === null) {
+                paymentRows.push(
+                    `<div class="sum-row small-row"><span>Entregado / Cambio:</span><span>No registrado</span></div>`
+                );
+            }
         }
     }
+
+    const missingNotice = data.missingFields && data.missingFields.length > 0
+        ? `<div class="missing-notice">Datos históricos no registrados: ${escapeHtml(data.missingFields.join(', '))}</div>`
+        : '';
 
     const footerBlock = tpl.footerText
         ? `<div class="footer-text">${formatMultilineHtml(tpl.footerText)}</div>`
         : '';
 
+    const ticketIdFooter = `<div class="ticket-footer-id">${safeSaleId ? `Ticket #${escapeHtml(safeSaleId)}` : 'Ticket # No disponible'}</div>`;
+
+    const headSubTitle = is58mm
+        ? `TOTAL${currLabel ? ` (${currLabel})` : ''}`
+        : `SUB${currLabel ? ` (${currLabel})` : ''}`;
+
     return `<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="utf-8" />
-<title>Ticket #${escapeHtml(safeSaleId)}</title>
+<title>${safeSaleId ? `Ticket #${escapeHtml(safeSaleId)}` : 'Ticket'}</title>
 <style>
     @page {
         size: ${paperWidth}mm auto;
@@ -375,6 +570,7 @@ export function buildThermalTicketHtml(
     .item-name-58 {
         font-weight: 700;
         word-break: break-word;
+        overflow-wrap: anywhere;
     }
     .item-row-58 {
         display: flex;
@@ -387,7 +583,7 @@ export function buildThermalTicketHtml(
         display: flex;
         align-items: flex-start;
         gap: 1.5mm;
-        margin-bottom: 1.2mm;
+        margin-bottom: 1.3mm;
     }
     .item-qty-80 {
         font-weight: 700;
@@ -398,9 +594,14 @@ export function buildThermalTicketHtml(
         flex: 1;
         min-width: 0;
         word-break: break-word;
+        overflow-wrap: anywhere;
     }
     .item-name-80 {
-        font-weight: 500;
+        font-weight: 600;
+    }
+    .item-unit-80 {
+        font-size: ${Math.max(6.8, bodyPt - 0.6)}pt;
+        margin-top: 0.3mm;
     }
     .item-sub-80, .item-sub {
         font-weight: 700;
@@ -447,6 +648,13 @@ export function buildThermalTicketHtml(
         margin-bottom: 0.8mm;
         font-weight: 600;
     }
+    .missing-notice {
+        font-size: ${Math.max(6.3, bodyPt - 1)}pt;
+        border-top: 1px dotted #000000;
+        padding-top: 1mm;
+        margin-top: 1mm;
+        word-break: break-word;
+    }
     .footer-text {
         text-align: center;
         font-size: ${bodyPt}pt;
@@ -455,24 +663,12 @@ export function buildThermalTicketHtml(
         margin-bottom: 1.5mm;
         word-break: break-word;
     }
-    .barcode-wrap {
+    .ticket-footer-id {
         text-align: center;
-        margin-top: 2mm;
-    }
-    .barcode-caption {
-        font-size: 5.5pt;
-        letter-spacing: 0.05em;
-        margin-bottom: 0.8mm;
-    }
-    .barcode-svg {
-        display: block;
-        margin: 0 auto;
-    }
-    .barcode-code {
-        font-size: 6.5pt;
+        font-size: ${Math.max(7, bodyPt - 0.5)}pt;
         font-weight: 700;
-        margin-top: 0.8mm;
-        letter-spacing: 0.06em;
+        letter-spacing: 0.04em;
+        margin-top: 1.5mm;
     }
     @media print {
         html, body {
@@ -491,8 +687,8 @@ export function buildThermalTicketHtml(
             ${metaLines.join('')}
         </div>
         <div class="table-head">
-            <span>${is58mm ? 'PRODUCTO / CANTIDAD' : 'CANT &nbsp; PRODUCTO'}</span>
-            <span>${is58mm ? `TOTAL (${currSym})` : `SUB (${currSym})`}</span>
+            <span>${is58mm ? 'PRODUCTO / CANTIDAD' : 'CANT &nbsp; PRODUCTO / P.U.'}</span>
+            <span>${escapeHtml(headSubTitle)}</span>
         </div>
         <div class="items-wrap">
             ${itemsHtml}
@@ -506,9 +702,10 @@ export function buildThermalTicketHtml(
             <span>${escapeHtml(totalFormatted)}</span>
         </div>
         ${paymentRows.length > 0 ? `<div class="pay-wrap">${paymentRows.join('')}</div>` : ''}
+        ${missingNotice}
         ${tpl.showFooterDivider ? '<div class="divider-dashed"></div>' : ''}
         ${footerBlock}
-        ${buildBarcodeSvg(safeSaleId)}
+        ${ticketIdFooter}
     </div>
 </body>
 </html>`;
@@ -585,7 +782,7 @@ export function printThermalTicket(
         const triggerPrint = async () => {
             try {
                 const win = iframe.contentWindow;
-                if (!win) {
+                if (!win || typeof win.print !== 'function') {
                     cleanup();
                     resolve(false);
                     return;
@@ -600,7 +797,7 @@ export function printThermalTicket(
                 win.print();
                 resolve(true);
             } catch (err) {
-                console.error('Error al enviar orden de impresión térmica:', err);
+                console.error('Error al abrir diálogo de impresión térmica:', err);
                 cleanup();
                 resolve(false);
             }

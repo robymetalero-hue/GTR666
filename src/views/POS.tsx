@@ -20,7 +20,7 @@ import { useElasticScroll } from '../utils/touchScroll';
 import { safeDispatchEvent } from '../utils/events';
 import { getFavorites, toggleFavorite } from '../utils/posUiPreferences';
 import { calculateDynamicTicketHeight, drawTicketItem } from '../utils/ticketFormatter';
-import { printThermalTicket } from '../utils/thermalPrint';
+import { buildHistoricalThermalTicketData, printThermalTicket, ThermalTicketItem } from '../utils/thermalPrint';
 
 interface SaleTab {
     id: number;
@@ -360,6 +360,11 @@ export default function POS() {
         cashReceived: string;
         destination?: string;
         notes?: string;
+        createdAt?: string;
+        cashierName?: string;
+        frozenItems?: ThermalTicketItem[];
+        frozenSubtotal?: number;
+        frozenDiscount?: number;
         pointsEarned?: number;
         pointsBalance?: number;
         splitPayment?: { cash_amount: number; qr_amount: number };
@@ -1096,42 +1101,15 @@ export default function POS() {
 
     const printPastTicketThermal = async (sale: any, items: any[]) => {
         if (!sale) return;
-        const currency: 'BOB' | 'USD' = sale.currency === 'USD' ? 'USD' : 'BOB';
-        const discountVal = Number(sale.discount || 0);
-        const finalTotal = Number(sale.total || 0);
-        const ok = await printThermalTicket(
-            {
-                saleId: sale.id,
-                date: sale.created_at || Date.now(),
-                cashier: sale.user_name || 'Cajero',
-                clientName: sale.client_name || undefined,
-                clientPhone: sale.client_phone || undefined,
-                notes: sale.notes || undefined,
-                currency,
-                items: (items || []).map((it: any) => {
-                    const qty = Number(it.quantity || 0);
-                    const unitPrice = Number(it.price || 0);
-                    return {
-                        name: it.product_name || 'Producto',
-                        quantity: qty,
-                        unitPrice,
-                        subtotal: qty * unitPrice,
-                        sku: it.product_sku || undefined,
-                    };
-                }),
-                subtotal: finalTotal + discountVal,
-                discount: discountVal,
-                total: finalTotal,
-                paymentMethod: sale.payment_method || 'Efectivo',
-                splitPayment: sale.split_payment,
-                isReprint: true,
-            },
-            receiptTemplate
-        );
+        const ticketData = buildHistoricalThermalTicketData(sale, items, { isReprint: true });
+        const ok = await printThermalTicket(ticketData, receiptTemplate);
         if (ok) {
-            showNotification(`✓ Reimprimiendo ticket #${sale.id} en impresora térmica.`, 'success');
+            const missingNote = ticketData.missingFields && ticketData.missingFields.length > 0
+                ? ` Faltan datos históricos: ${ticketData.missingFields.join(', ')}.`
+                : '';
+            showNotification(`Se abrió el diálogo de impresión.${missingNote}`, 'info');
         } else {
-            showNotification('No se pudo abrir la orden de impresión térmica.', 'error');
+            showNotification('No se pudo abrir el diálogo de impresión. Puedes reintentar o descargar el PDF.', 'error');
         }
     };
 
@@ -1410,9 +1388,9 @@ export default function POS() {
         }
     };
 
-    const [notification, setNotification] = useState<{ message: string, type: 'success' | 'error' } | null>(null);
+    const [notification, setNotification] = useState<{ message: string, type: 'success' | 'error' | 'info' } | null>(null);
 
-    const showNotification = (message: string, type: 'success' | 'error' = 'success') => {
+    const showNotification = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
         setNotification({ message, type });
         setTimeout(() => {
             setNotification(null);
@@ -1884,6 +1862,21 @@ export default function POS() {
                     });
                     
                     const activeTotalForPrint = checkoutCurrency === 'USD' ? usdTotal : total;
+                    const saleCreatedAt = data.created_at || new Date().toISOString();
+                    const saleCashierName = user?.username || 'Cajero';
+                    const frozenItemsForTicket: ThermalTicketItem[] = cart.map((item: any) => {
+                        const qty = Number(item.cartQuantity || 1);
+                        const unitPrice = checkoutCurrency === 'USD' ? getCartItemPriceUSD(item) : getCartItemPriceBs(item);
+                        return {
+                            name: item.name || 'Producto',
+                            quantity: qty,
+                            unitPrice,
+                            subtotal: unitPrice * qty,
+                            sku: item.sku || undefined,
+                        };
+                    });
+                    const frozenSubtotalForTicket = checkoutCurrency === 'USD' ? usdSubtotal : subtotal;
+                    const frozenDiscountForTicket = checkoutCurrency === 'USD' ? (discountValue / exchangeRate) : discountValue;
                     const spentInBsForPoints = checkoutCurrency === 'USD' ? (activeTotalForPrint * exchangeRate) : activeTotalForPrint;
                     const computedPointsEarned = matchedClient ? Math.floor(spentInBsForPoints / 10) : 0;
                     const computedPointsBalance = matchedClient
@@ -1892,8 +1885,13 @@ export default function POS() {
 
                     void printCurrentSaleThermal({
                         saleId,
+                        date: saleCreatedAt,
+                        cashier: saleCashierName,
                         paymentMethod: methodToUse,
                         items: [...cart],
+                        frozenItems: frozenItemsForTicket,
+                        frozenSubtotal: frozenSubtotalForTicket,
+                        frozenDiscount: frozenDiscountForTicket,
                         clientName,
                         clientPhone,
                         discountValue,
@@ -1909,6 +1907,10 @@ export default function POS() {
                         notes: effectiveCheckoutNotes,
                         splitPayment: splitPaymentObj,
                         isReprint: false,
+                    }).then((opened) => {
+                        if (!opened) {
+                            showNotification("Venta registrada, pero no se pudo abrir el diálogo de impresión. Usa Reimprimir o PDF.", "error");
+                        }
                     });
                     
                     setReceiptConfirmation({
@@ -1929,6 +1931,11 @@ export default function POS() {
                         cashReceived,
                         destination: creditDestination,
                         notes: effectiveCheckoutNotes,
+                        createdAt: saleCreatedAt,
+                        cashierName: saleCashierName,
+                        frozenItems: frozenItemsForTicket,
+                        frozenSubtotal: frozenSubtotalForTicket,
+                        frozenDiscount: frozenDiscountForTicket,
                         pointsEarned: computedPointsEarned,
                         pointsBalance: computedPointsBalance,
                         splitPayment: splitPaymentObj
@@ -1959,9 +1966,9 @@ export default function POS() {
                     setIsCheckoutOpen(false);
                     triggerVibrate([80, 50, 80]);
                     if (data.isDuplicate) {
-                        showNotification("✓ Venta recuperada de transacción anterior (ya registrada). Enviando ticket a impresora térmica.", "success");
+                        showNotification("✓ Venta recuperada de transacción anterior (ya registrada). Se abrió el diálogo de impresión.", "success");
                     } else {
-                        showNotification("✓ Venta procesada. Enviando ticket a impresora térmica.", "success");
+                        showNotification("✓ Venta procesada. Se abrió el diálogo de impresión.", "success");
                     }
                 } else {
                     const errData = await res.json();
@@ -1988,8 +1995,13 @@ export default function POS() {
 
     const printCurrentSaleThermal = async (params: {
         saleId?: number | string;
+        date?: string | Date | null;
+        cashier?: string;
         paymentMethod: string;
         items: any[];
+        frozenItems?: ThermalTicketItem[];
+        frozenSubtotal?: number;
+        frozenDiscount?: number;
         clientName?: string;
         clientPhone?: string;
         discountValue?: number;
@@ -2008,12 +2020,29 @@ export default function POS() {
     }) => {
         const activeCurrency: 'BOB' | 'USD' = params.currency || 'BOB';
         const activeRate = params.exchangeRate || exchangeRate || 6.96;
-        const rawSubtotal = activeCurrency === 'USD'
-            ? (params.items || []).reduce((acc, item) => acc + getCartItemPriceUSD(item) * (item.cartQuantity || 1), 0)
-            : Number(params.subtotal || 0);
-        const rawDiscount = activeCurrency === 'USD'
-            ? Number(params.discountValue || 0) / activeRate
-            : Number(params.discountValue || 0);
+        const resolvedItems: ThermalTicketItem[] = params.frozenItems && params.frozenItems.length > 0
+            ? params.frozenItems
+            : (params.items || []).map((item: any) => {
+                const qty = Number(item.cartQuantity || 1);
+                const unitPrice = activeCurrency === 'USD' ? getCartItemPriceUSD(item) : getCartItemPriceBs(item);
+                return {
+                    name: item.name || 'Producto',
+                    quantity: qty,
+                    unitPrice,
+                    subtotal: unitPrice * qty,
+                    sku: item.sku || undefined,
+                };
+            });
+        const rawSubtotal = params.frozenSubtotal !== undefined
+            ? params.frozenSubtotal
+            : (activeCurrency === 'USD'
+                ? resolvedItems.reduce((acc, it) => acc + Number(it.subtotal || 0), 0)
+                : Number(params.subtotal || 0));
+        const rawDiscount = params.frozenDiscount !== undefined
+            ? params.frozenDiscount
+            : (activeCurrency === 'USD'
+                ? Number(params.discountValue || 0) / activeRate
+                : Number(params.discountValue || 0));
         const recNum = params.cashReceived && String(params.cashReceived).trim() !== ''
             ? parseFloat(String(params.cashReceived))
             : undefined;
@@ -2021,24 +2050,14 @@ export default function POS() {
         return printThermalTicket(
             {
                 saleId: params.saleId,
-                date: new Date(),
-                cashier: user?.username || 'Cajero',
+                date: params.date ?? null,
+                cashier: params.cashier || user?.username || null,
                 clientName: params.clientName || undefined,
                 clientPhone: params.clientPhone || undefined,
                 destination: params.paymentMethod === 'Crédito' ? params.destination : undefined,
                 notes: params.notes || undefined,
                 currency: activeCurrency,
-                items: (params.items || []).map((item: any) => {
-                    const qty = Number(item.cartQuantity || 1);
-                    const unitPrice = activeCurrency === 'USD' ? getCartItemPriceUSD(item) : getCartItemPriceBs(item);
-                    return {
-                        name: item.name || 'Producto',
-                        quantity: qty,
-                        unitPrice,
-                        subtotal: unitPrice * qty,
-                        sku: item.sku || undefined,
-                    };
-                }),
+                items: resolvedItems,
                 subtotal: rawSubtotal,
                 discount: rawDiscount,
                 pointsRedeemed: params.pointsRedeemed || 0,
@@ -3002,8 +3021,8 @@ export default function POS() {
                                         <CheckCircle2 className="w-6 h-6 animate-pulse" />
                                     </div>
                                     <div>
-                                        <h4 className="font-sans font-black text-xs text-emerald-600 dark:text-emerald-400 tracking-wider uppercase">¡Recibo Generado!</h4>
-                                        <p className="text-[10px] font-semibold text-slate-400">La venta se completó y se descargó el PDF</p>
+                                        <h4 className="font-sans font-black text-xs text-emerald-600 dark:text-emerald-400 tracking-wider uppercase">¡Venta Registrada!</h4>
+                                        <p className="text-[10px] font-semibold text-slate-400">Usa Reimprimir o PDF si necesitas otra copia</p>
                                     </div>
                                 </div>
                                 <button 
@@ -3099,8 +3118,13 @@ export default function POS() {
                                     onClick={async () => {
                                         const ok = await printCurrentSaleThermal({
                                             saleId: receiptConfirmation.saleId,
+                                            date: receiptConfirmation.createdAt ?? null,
+                                            cashier: receiptConfirmation.cashierName,
                                             paymentMethod: receiptConfirmation.paymentMethod,
                                             items: receiptConfirmation.items,
+                                            frozenItems: receiptConfirmation.frozenItems,
+                                            frozenSubtotal: receiptConfirmation.frozenSubtotal,
+                                            frozenDiscount: receiptConfirmation.frozenDiscount,
                                             clientName: receiptConfirmation.clientName,
                                             clientPhone: receiptConfirmation.clientPhone,
                                             discountValue: receiptConfirmation.discountValue,
@@ -3118,9 +3142,9 @@ export default function POS() {
                                             isReprint: true,
                                         });
                                         if (ok) {
-                                            showNotification("✓ Orden de reimpresión enviada a impresora térmica.", "success");
+                                            showNotification("Se abrió el diálogo de impresión.", "info");
                                         } else {
-                                            showNotification("No se pudo abrir la orden de impresión térmica.", "error");
+                                            showNotification("No se pudo abrir el diálogo de impresión. Puedes reintentar o descargar el PDF.", "error");
                                         }
                                     }}
                                     className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition flex items-center justify-center gap-1.5 shadow-md shadow-indigo-600/10 cursor-pointer"
@@ -3173,9 +3197,11 @@ export default function POS() {
                 <div id="pos-toast" className={`fixed bottom-24 lg:bottom-6 right-6 z-50 flex items-center gap-3 px-5 py-3.5 rounded-2xl shadow-xl border text-xs font-bold transition-all duration-300 animate-in fade-in slide-in-from-bottom-5 ${
                     notification.type === 'success' 
                         ? 'bg-emerald-600 border-emerald-500 text-white shadow-emerald-500/10' 
-                        : 'bg-rose-600 border-rose-500 text-white shadow-rose-500/10'
+                        : notification.type === 'info'
+                            ? 'bg-slate-800 border-slate-700 text-white shadow-slate-900/20'
+                            : 'bg-rose-600 border-rose-500 text-white shadow-rose-500/10'
                 }`}>
-                    <span className="text-sm">{notification.type === 'success' ? '✓' : '⚠️'}</span>
+                    <span className="text-sm">{notification.type === 'success' ? '✓' : notification.type === 'info' ? 'ⓘ' : '⚠️'}</span>
                     <span>{notification.message}</span>
                 </div>
             )}
