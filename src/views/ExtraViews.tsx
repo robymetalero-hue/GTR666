@@ -6,7 +6,7 @@ import {
     Receipt, Trash2, Printer, Search, RefreshCw, Folder, Sparkles, 
     ArrowLeftRight, FileBarChart, PieChart, TrendingUp, AlertCircle, 
     Check, Undo2, Smartphone, HelpCircle, Activity, ChevronRight, Ban,
-    Plus, PlusCircle, Eye, MessageCircle, X, Share2, PackageSearch, History
+    Plus, PlusCircle, Eye, MessageCircle, X, Share2, PackageSearch, History, Download
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { jsPDF } from 'jspdf';
@@ -14,6 +14,7 @@ import DateRangePicker, { DateRange } from '../components/DateRangePicker';
 import ThreeDHourlySalesChart from '../components/ThreeDHourlySalesChart';
 import { useElasticScroll } from '../utils/touchScroll';
 import { calculateDynamicTicketHeight, drawTicketItem } from '../utils/ticketFormatter';
+import { printThermalTicket } from '../utils/thermalPrint';
 import { 
     ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip as RechartsTooltip, 
     PieChart as RechartsPieChart, Pie, Cell, BarChart, Bar, Legend as RechartsLegend
@@ -919,13 +920,57 @@ export function HistorialVentasView() {
         return canvas;
     };
 
+    // Direct thermal reprint via PC driver
+    const handleReprintThermal = async (sale: any, items: any[]) => {
+        if (!sale) return;
+        const currency: 'BOB' | 'USD' = sale.currency === 'USD' ? 'USD' : 'BOB';
+        const discountVal = Number(sale.discount || 0);
+        const finalTotal = Number(sale.total || 0);
+        const ok = await printThermalTicket(
+            {
+                saleId: sale.id,
+                date: sale.created_at || Date.now(),
+                cashier: sale.user_name || 'Cajero',
+                clientName: sale.client_name || undefined,
+                clientPhone: sale.client_phone || undefined,
+                notes: sale.notes || undefined,
+                currency,
+                items: (items || []).map((it: any) => {
+                    const qty = Number(it.quantity || 0);
+                    const unitPrice = Number(it.price || 0);
+                    return {
+                        name: it.product_name || 'Producto',
+                        quantity: qty,
+                        unitPrice,
+                        subtotal: qty * unitPrice,
+                        sku: it.product_sku || undefined,
+                    };
+                }),
+                subtotal: finalTotal + discountVal,
+                discount: discountVal,
+                total: finalTotal,
+                paymentMethod: sale.payment_method || 'Efectivo',
+                splitPayment: sale.split_payment,
+                isReprint: true,
+            },
+            receiptTemplate
+        );
+        if (ok) {
+            showNotification(`✓ Reimprimiendo ticket #${sale.id} en impresora térmica.`, 'success');
+        } else {
+            showNotification('No se pudo abrir la orden de impresión térmica.', 'error');
+        }
+    };
+
     // Trigger PDF download
     const handleReprintPDF = (sale: any, items: any[]) => {
         try {
             const doc = generateTicketPDF(sale, items);
             doc.save(`Ticket_Copia_GTR_POS_${sale.id}.pdf`);
+            showNotification(`✓ Ticket #${sale.id} descargado en PDF.`, 'success');
         } catch (err) {
             console.error("Error creating and downloading reprint PDF", err);
+            showNotification('No se pudo generar el ticket en PDF.', 'error');
         }
     };
 
@@ -1682,7 +1727,7 @@ export function HistorialVentasView() {
                                 
                                 <div className="grid grid-cols-2 gap-2">
                                     <button
-                                        onClick={() => handleReprintPDF(selectedSale, saleItems)}
+                                        onClick={() => void handleReprintThermal(selectedSale, saleItems)}
                                         className="py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs rounded-xl tracking-wider flex items-center justify-center gap-1.5 cursor-pointer uppercase transition-all shadow-xs"
                                     >
                                         <Printer size={13} /> Reimprimir
@@ -1695,6 +1740,14 @@ export function HistorialVentasView() {
                                         <Share2 size={13} /> Compartir
                                     </button>
                                 </div>
+
+                                <button
+                                    type="button"
+                                    onClick={() => handleReprintPDF(selectedSale, saleItems)}
+                                    className="w-full py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-extrabold text-xs rounded-xl tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-all border border-slate-200/80 dark:border-slate-750 uppercase"
+                                >
+                                    <Download size={13} /> Descargar PDF
+                                </button>
 
                                 <button
                                     onClick={() => {
@@ -1856,10 +1909,18 @@ export function HistorialVentasView() {
                             <div className="border-t border-slate-150 dark:border-slate-850 pt-3 flex flex-col sm:flex-row sm:items-center justify-between shrink-0 gap-2">
                                 <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 w-full sm:w-auto">
                                     <button
-                                        onClick={() => handleReprintPDF(selectedSale, saleItems)}
+                                        onClick={() => void handleReprintThermal(selectedSale, saleItems)}
                                         className="py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs rounded-xl tracking-wider flex items-center justify-center gap-1.5 cursor-pointer uppercase transition-all"
                                     >
                                         <Printer size={13} /> Reimprimir
+                                    </button>
+                                    <button
+                                        type="button"
+                                        title="Descargar ticket en PDF"
+                                        onClick={() => handleReprintPDF(selectedSale, saleItems)}
+                                        className="py-2.5 px-3.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-extrabold text-xs rounded-xl tracking-wider flex items-center justify-center gap-1.5 cursor-pointer uppercase transition-all border border-slate-200/80 dark:border-slate-750"
+                                    >
+                                        <Download size={13} /> PDF
                                     </button>
                                     <button
                                         onClick={() => triggerShareOptions(selectedSale, saleItems)}

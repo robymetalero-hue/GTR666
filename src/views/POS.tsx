@@ -20,6 +20,7 @@ import { useElasticScroll } from '../utils/touchScroll';
 import { safeDispatchEvent } from '../utils/events';
 import { getFavorites, toggleFavorite } from '../utils/posUiPreferences';
 import { calculateDynamicTicketHeight, drawTicketItem } from '../utils/ticketFormatter';
+import { printThermalTicket } from '../utils/thermalPrint';
 
 interface SaleTab {
     id: number;
@@ -358,6 +359,9 @@ export default function POS() {
         exchangeRate: number;
         cashReceived: string;
         destination?: string;
+        notes?: string;
+        pointsEarned?: number;
+        pointsBalance?: number;
         splitPayment?: { cash_amount: number; qr_amount: number };
     } | null>(null);
     const [quickWhatsappPhone, setQuickWhatsappPhone] = useState<string>("");
@@ -1087,6 +1091,47 @@ export default function POS() {
             showNotification("Fallo al obtener última venta.", "error");
         } finally {
             setLoadingLastSale(false);
+        }
+    };
+
+    const printPastTicketThermal = async (sale: any, items: any[]) => {
+        if (!sale) return;
+        const currency: 'BOB' | 'USD' = sale.currency === 'USD' ? 'USD' : 'BOB';
+        const discountVal = Number(sale.discount || 0);
+        const finalTotal = Number(sale.total || 0);
+        const ok = await printThermalTicket(
+            {
+                saleId: sale.id,
+                date: sale.created_at || Date.now(),
+                cashier: sale.user_name || 'Cajero',
+                clientName: sale.client_name || undefined,
+                clientPhone: sale.client_phone || undefined,
+                notes: sale.notes || undefined,
+                currency,
+                items: (items || []).map((it: any) => {
+                    const qty = Number(it.quantity || 0);
+                    const unitPrice = Number(it.price || 0);
+                    return {
+                        name: it.product_name || 'Producto',
+                        quantity: qty,
+                        unitPrice,
+                        subtotal: qty * unitPrice,
+                        sku: it.product_sku || undefined,
+                    };
+                }),
+                subtotal: finalTotal + discountVal,
+                discount: discountVal,
+                total: finalTotal,
+                paymentMethod: sale.payment_method || 'Efectivo',
+                splitPayment: sale.split_payment,
+                isReprint: true,
+            },
+            receiptTemplate
+        );
+        if (ok) {
+            showNotification(`✓ Reimprimiendo ticket #${sale.id} en impresora térmica.`, 'success');
+        } else {
+            showNotification('No se pudo abrir la orden de impresión térmica.', 'error');
         }
     };
 
@@ -1838,11 +1883,37 @@ export default function POS() {
                         }
                     });
                     
-                    generateTicketPDF(methodToUse, saleId, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, creditDestination, effectiveCheckoutNotes, splitPaymentObj);
+                    const activeTotalForPrint = checkoutCurrency === 'USD' ? usdTotal : total;
+                    const spentInBsForPoints = checkoutCurrency === 'USD' ? (activeTotalForPrint * exchangeRate) : activeTotalForPrint;
+                    const computedPointsEarned = matchedClient ? Math.floor(spentInBsForPoints / 10) : 0;
+                    const computedPointsBalance = matchedClient
+                        ? Math.max(0, (matchedClient.points || 0) - (pointsRedeemedValue || 0) + computedPointsEarned)
+                        : undefined;
+
+                    void printCurrentSaleThermal({
+                        saleId,
+                        paymentMethod: methodToUse,
+                        items: [...cart],
+                        clientName,
+                        clientPhone,
+                        discountValue,
+                        total: activeTotalForPrint,
+                        subtotal,
+                        pointsRedeemed: pointsRedeemedValue,
+                        pointsEarned: computedPointsEarned,
+                        pointsBalance: computedPointsBalance,
+                        currency: checkoutCurrency,
+                        exchangeRate,
+                        cashReceived,
+                        destination: creditDestination,
+                        notes: effectiveCheckoutNotes,
+                        splitPayment: splitPaymentObj,
+                        isReprint: false,
+                    });
                     
                     setReceiptConfirmation({
                         saleId,
-                        total: checkoutCurrency === 'USD' ? usdTotal : total,
+                        total: activeTotalForPrint,
                         currency: checkoutCurrency,
                         itemsCount: cart.reduce((acc, item) => acc + item.cartQuantity, 0),
                         paymentMethod: methodToUse,
@@ -1857,6 +1928,9 @@ export default function POS() {
                         exchangeRate,
                         cashReceived,
                         destination: creditDestination,
+                        notes: effectiveCheckoutNotes,
+                        pointsEarned: computedPointsEarned,
+                        pointsBalance: computedPointsBalance,
                         splitPayment: splitPaymentObj
                     });
 
@@ -1885,9 +1959,9 @@ export default function POS() {
                     setIsCheckoutOpen(false);
                     triggerVibrate([80, 50, 80]);
                     if (data.isDuplicate) {
-                        showNotification("✓ Venta recuperada de transacción anterior (ya registrada). Recibo térmico PDF descargado.", "success");
+                        showNotification("✓ Venta recuperada de transacción anterior (ya registrada). Enviando ticket a impresora térmica.", "success");
                     } else {
-                        showNotification("✓ Venta procesada y recibo térmico PDF descargado.", "success");
+                        showNotification("✓ Venta procesada. Enviando ticket a impresora térmica.", "success");
                     }
                 } else {
                     const errData = await res.json();
@@ -1911,6 +1985,74 @@ export default function POS() {
     useEffect(() => {
         executeCheckoutRef.current = executeCheckout;
     }, [executeCheckout]);
+
+    const printCurrentSaleThermal = async (params: {
+        saleId?: number | string;
+        paymentMethod: string;
+        items: any[];
+        clientName?: string;
+        clientPhone?: string;
+        discountValue?: number;
+        total: number;
+        subtotal: number;
+        pointsRedeemed?: number;
+        pointsEarned?: number;
+        pointsBalance?: number;
+        currency: 'BOB' | 'USD';
+        exchangeRate: number;
+        cashReceived?: string;
+        destination?: string;
+        notes?: string;
+        splitPayment?: { cash_amount: number; qr_amount: number };
+        isReprint?: boolean;
+    }) => {
+        const activeCurrency: 'BOB' | 'USD' = params.currency || 'BOB';
+        const activeRate = params.exchangeRate || exchangeRate || 6.96;
+        const rawSubtotal = activeCurrency === 'USD'
+            ? (params.items || []).reduce((acc, item) => acc + getCartItemPriceUSD(item) * (item.cartQuantity || 1), 0)
+            : Number(params.subtotal || 0);
+        const rawDiscount = activeCurrency === 'USD'
+            ? Number(params.discountValue || 0) / activeRate
+            : Number(params.discountValue || 0);
+        const recNum = params.cashReceived && String(params.cashReceived).trim() !== ''
+            ? parseFloat(String(params.cashReceived))
+            : undefined;
+
+        return printThermalTicket(
+            {
+                saleId: params.saleId,
+                date: new Date(),
+                cashier: user?.username || 'Cajero',
+                clientName: params.clientName || undefined,
+                clientPhone: params.clientPhone || undefined,
+                destination: params.paymentMethod === 'Crédito' ? params.destination : undefined,
+                notes: params.notes || undefined,
+                currency: activeCurrency,
+                items: (params.items || []).map((item: any) => {
+                    const qty = Number(item.cartQuantity || 1);
+                    const unitPrice = activeCurrency === 'USD' ? getCartItemPriceUSD(item) : getCartItemPriceBs(item);
+                    return {
+                        name: item.name || 'Producto',
+                        quantity: qty,
+                        unitPrice,
+                        subtotal: unitPrice * qty,
+                        sku: item.sku || undefined,
+                    };
+                }),
+                subtotal: rawSubtotal,
+                discount: rawDiscount,
+                pointsRedeemed: params.pointsRedeemed || 0,
+                pointsEarned: params.pointsEarned || 0,
+                pointsBalance: params.pointsBalance,
+                total: Number(params.total || 0),
+                paymentMethod: params.paymentMethod,
+                splitPayment: params.splitPayment,
+                cashReceived: recNum && !isNaN(recNum) && recNum > 0 ? recNum : undefined,
+                isReprint: params.isReprint,
+            },
+            receiptTemplate
+        );
+    };
 
     const generateTicketPDF = (
         methodUsed: string,
@@ -2954,6 +3096,41 @@ export default function POS() {
                             {/* CTAs */}
                             <div className="flex gap-2">
                                 <button
+                                    onClick={async () => {
+                                        const ok = await printCurrentSaleThermal({
+                                            saleId: receiptConfirmation.saleId,
+                                            paymentMethod: receiptConfirmation.paymentMethod,
+                                            items: receiptConfirmation.items,
+                                            clientName: receiptConfirmation.clientName,
+                                            clientPhone: receiptConfirmation.clientPhone,
+                                            discountValue: receiptConfirmation.discountValue,
+                                            total: receiptConfirmation.total,
+                                            subtotal: receiptConfirmation.subtotal,
+                                            pointsRedeemed: receiptConfirmation.pointsRedeemedValue,
+                                            pointsEarned: receiptConfirmation.pointsEarned,
+                                            pointsBalance: receiptConfirmation.pointsBalance,
+                                            currency: receiptConfirmation.currency,
+                                            exchangeRate: receiptConfirmation.exchangeRate,
+                                            cashReceived: receiptConfirmation.cashReceived,
+                                            destination: receiptConfirmation.destination,
+                                            notes: receiptConfirmation.notes,
+                                            splitPayment: receiptConfirmation.splitPayment,
+                                            isReprint: true,
+                                        });
+                                        if (ok) {
+                                            showNotification("✓ Orden de reimpresión enviada a impresora térmica.", "success");
+                                        } else {
+                                            showNotification("No se pudo abrir la orden de impresión térmica.", "error");
+                                        }
+                                    }}
+                                    className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition flex items-center justify-center gap-1.5 shadow-md shadow-indigo-600/10 cursor-pointer"
+                                >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span>Reimprimir Ticket</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    title="Descargar ticket en PDF"
                                     onClick={() => {
                                         generateTicketPDF(
                                             receiptConfirmation.paymentMethod,
@@ -2969,15 +3146,15 @@ export default function POS() {
                                             receiptConfirmation.exchangeRate,
                                             receiptConfirmation.cashReceived,
                                             receiptConfirmation.destination,
-                                            undefined,
+                                            receiptConfirmation.notes,
                                             receiptConfirmation.splitPayment
                                         );
-                                        showNotification("✓ Copia del ticket de venta descargada.", "success");
+                                        showNotification("✓ Ticket PDF descargado.", "success");
                                     }}
-                                    className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition flex items-center justify-center gap-1.5 shadow-md shadow-indigo-600/10 cursor-pointer"
+                                    className="px-3 py-2.5 bg-slate-100 dark:bg-slate-850 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl text-[10px] font-black uppercase tracking-wider transition flex items-center justify-center gap-1 border border-slate-200/80 dark:border-slate-750 cursor-pointer"
                                 >
-                                    <Printer className="w-3.5 h-3.5" />
-                                    <span>Reimprimir Ticket</span>
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>PDF</span>
                                 </button>
                                 <button
                                     onClick={() => setReceiptConfirmation(null)}
@@ -4063,11 +4240,20 @@ export default function POS() {
                                             WhatsApp
                                         </button>
                                         <button
-                                            onClick={() => generatePastTicketPDF(lastSaleDetails, lastSaleItems)}
+                                            onClick={() => void printPastTicketThermal(lastSaleDetails, lastSaleItems)}
                                             className="flex-1 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-black uppercase rounded-xl transition flex items-center justify-center gap-1.5 shadow-lg shadow-indigo-500/10 cursor-pointer whitespace-nowrap"
                                         >
                                             <Printer size={12} />
-                                            Re-Imprimir PDF
+                                            Reimprimir
+                                        </button>
+                                        <button
+                                            type="button"
+                                            title="Descargar copia en PDF"
+                                            onClick={() => generatePastTicketPDF(lastSaleDetails, lastSaleItems)}
+                                            className="px-3.5 py-2.5 bg-slate-100 dark:bg-slate-850 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-black uppercase rounded-xl transition flex items-center justify-center gap-1.5 border border-slate-200/80 dark:border-slate-750 cursor-pointer whitespace-nowrap"
+                                        >
+                                            <Download size={12} />
+                                            PDF
                                         </button>
                                     </>
                                 )}
