@@ -177,172 +177,36 @@ function saveLocalStorageQueue(queue: OfflineSale[]): void {
 }
 
 /**
- * Saves a sale to the offline queue (with idempotency deduplication by clientOperationId)
+ * Offline mode permanently disabled (100% Online Atomic Cloud Architecture).
  */
-export async function saveOfflineSale(salePayload: any, clientName?: string, clientPhone?: string): Promise<OfflineSale> {
-    // Ensure payload has a unique idempotency clientOperationId
-    const opId = salePayload?.clientOperationId || salePayload?.client_operation_id || `offline_op_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const safePayload = {
-        ...salePayload,
-        clientOperationId: opId
-    };
-
-    let currentUserId: number | string | undefined = salePayload?.user_id;
-    let currentUsername: string | undefined = salePayload?.user_name || salePayload?.username;
-    if ((!currentUserId || !currentUsername) && typeof window !== 'undefined') {
-        try {
-            const rawUser = localStorage.getItem('user');
-            if (rawUser) {
-                const parsed = JSON.parse(rawUser);
-                if (!currentUserId) currentUserId = parsed.id;
-                if (!currentUsername) currentUsername = parsed.username;
-            }
-        } catch (_) {}
-    }
-
-    if (currentUserId && !safePayload.user_id) {
-        safePayload.user_id = currentUserId;
-    }
-    if (currentUsername && !safePayload.user_name) {
-        safePayload.user_name = currentUsername;
-    }
-
-    const offlineSale: OfflineSale = {
-        id: `offline_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        salePayload: safePayload,
-        clientName,
-        clientPhone,
-        ownerUserId: currentUserId,
-        ownerUsername: currentUsername,
-        createdAt: new Date().toISOString()
-    };
-
-    // Guard 1: If this operation was already completed online or synced, do not queue it again
-    if (isOperationCompleted(opId)) {
-        console.log('[Offline DB] Skipping saveOfflineSale because operation is already marked completed:', opId);
-        return offlineSale;
-    }
-
-    // Guard 2: Check if an offline sale with the exact same clientOperationId is already queued
-    try {
-        const existingSales = await getOfflineSales();
-        const duplicate = existingSales.find(s => {
-            const sOpId = s.salePayload?.clientOperationId || s.salePayload?.client_operation_id;
-            return sOpId && sOpId === opId;
-        });
-        if (duplicate) {
-            console.log('[Offline DB] Sale with clientOperationId already exists in queue, returning existing:', duplicate.id);
-            return duplicate;
-        }
-    } catch (_) {}
-
-    try {
-        const db = await openDB();
-        return new Promise((resolve, reject) => {
-            const transaction = db.transaction(STORE_NAME, 'readwrite');
-            const store = transaction.objectStore(STORE_NAME);
-            const request = store.put(offlineSale);
-
-            request.onsuccess = () => {
-                db.close();
-                console.log('[Offline DB] Sale saved successfully to IndexedDB:', offlineSale.id);
-                safeDispatchEvent('offline_queue_changed', { detail: { action: 'add_sale', sale: offlineSale } });
-                resolve(offlineSale);
-            };
-
-            request.onerror = () => {
-                db.close();
-                reject(request.error || new Error('Failed to save to IndexedDB'));
-            };
-        });
-    } catch (err) {
-        console.warn('[Offline DB] IndexedDB unavailable, falling back to LocalStorage:', err);
-        const queue = getLocalStorageQueue();
-        const existsInLs = queue.find(s => (s.salePayload?.clientOperationId || s.salePayload?.client_operation_id) === opId);
-        if (!existsInLs) {
-            queue.push(offlineSale);
-            saveLocalStorageQueue(queue);
-        }
-        safeDispatchEvent('offline_queue_changed', { detail: { action: 'add_sale', sale: offlineSale } });
-        return existsInLs || offlineSale;
-    }
+export async function saveOfflineSale(_salePayload: any, _clientName?: string, _clientPhone?: string): Promise<OfflineSale> {
+    throw new Error("Modo offline deshabilitado: se requiere conexión activa en línea con Cloud Firestore.");
 }
 
 /**
- * Retrieves all offline sales from the queue, filtering out completed/resurrected operations and deduplicating by clientOperationId
+ * Retrieves offline sales: always purges any legacy queue remnants and returns [].
  */
 export async function getOfflineSales(): Promise<OfflineSale[]> {
-    let rawList: OfflineSale[] = [];
-    try {
-        const db = await openDB();
-        rawList = await new Promise<OfflineSale[]>((resolve, reject) => {
-            const transaction = db.transaction(STORE_NAME, 'readonly');
-            const store = transaction.objectStore(STORE_NAME);
-            const request = store.getAll();
-
-            request.onsuccess = () => {
-                db.close();
-                resolve(request.result || []);
-            };
-
-            request.onerror = () => {
-                db.close();
-                reject(request.error || new Error('Failed to fetch from IndexedDB'));
-            };
-        });
-    } catch (err) {
-        console.warn('[Offline DB] IndexedDB fetch failed, using fallback:', err);
-        rawList = getLocalStorageQueue();
+    memoryQueue = [];
+    if (typeof window !== 'undefined' && window.localStorage) {
+        try { localStorage.removeItem('gtr_offline_sales_queue'); } catch {}
     }
-
-    const completed = getCompletedOperations();
-    const seenOpIds = new Set<string>();
-    const cleanList: OfflineSale[] = [];
-    const staleIdsToDelete: string[] = [];
-
-    for (const item of rawList) {
-        if (!item || !item.id) continue;
-        const opId = item.salePayload?.clientOperationId || item.salePayload?.client_operation_id;
-        if (completed.has(item.id) || (opId && completed.has(opId))) {
-            staleIdsToDelete.push(item.id);
-            continue;
-        }
-        if (opId) {
-            if (seenOpIds.has(opId)) {
-                staleIdsToDelete.push(item.id);
-                continue;
-            }
-            seenOpIds.add(opId);
-        }
-        cleanList.push(item);
-    }
-
-    // Background cleanup of any stale/duplicate items found in IndexedDB or LocalStorage
-    if (staleIdsToDelete.length > 0) {
-        openDB().then(db => {
-            try {
-                const tx = db.transaction(STORE_NAME, 'readwrite');
-                const store = tx.objectStore(STORE_NAME);
-                staleIdsToDelete.forEach(id => {
-                    try { store.delete(id); } catch {}
-                });
-                tx.oncomplete = () => db.close();
-                tx.onerror = () => db.close();
-            } catch {
-                db.close();
-            }
-        }).catch(() => {});
-
+    withTimeout((async () => {
         try {
-            const lsQueue = getLocalStorageQueue();
-            if (lsQueue.length > 0) {
-                const filteredLs = lsQueue.filter(s => !staleIdsToDelete.includes(s.id) && !completed.has(s.id));
-                saveLocalStorageQueue(filteredLs);
+            const db = await openDB();
+            if (db.objectStoreNames.contains(STORE_NAME)) {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                tx.objectStore(STORE_NAME).clear();
+                await new Promise<void>((res) => {
+                    tx.oncomplete = () => { try { db.close(); } catch {} res(); };
+                    tx.onerror = () => { try { db.close(); } catch {} res(); };
+                });
+            } else {
+                db.close();
             }
         } catch {}
-    }
-
-    return cleanList;
+    })(), 250).catch(() => {});
+    return [];
 }
 
 /**
@@ -350,70 +214,23 @@ export async function getOfflineSales(): Promise<OfflineSale[]> {
  */
 export async function deleteOfflineSale(id: string, clientOperationId?: string): Promise<void> {
     let resolvedOpId = clientOperationId;
-
-    // Also purge from LocalStorage and memoryQueue unconditionally to prevent resurrection
     try {
         const lsQueue = getLocalStorageQueue();
         const foundInLs = lsQueue.find(item => item.id === id);
         if (!resolvedOpId && foundInLs) {
             resolvedOpId = foundInLs.salePayload?.clientOperationId || foundInLs.salePayload?.client_operation_id;
         }
-        const filtered = lsQueue.filter(item => {
-            if (item.id === id) return false;
-            const itemOpId = item.salePayload?.clientOperationId || item.salePayload?.client_operation_id;
-            if (resolvedOpId && itemOpId === resolvedOpId) return false;
-            return true;
-        });
-        saveLocalStorageQueue(filtered);
-    } catch (e) {
-        console.warn('[Offline DB] Error cleaning LocalStorage queue during delete:', e);
-    }
-
-    try {
-        const db = await openDB();
-        await new Promise<void>((resolve, reject) => {
-            const transaction = db.transaction(STORE_NAME, 'readwrite');
-            const store = transaction.objectStore(STORE_NAME);
-            const getReq = store.get(id);
-
-            getReq.onsuccess = () => {
-                const record = getReq.result as OfflineSale | undefined;
-                if (!resolvedOpId && record) {
-                    resolvedOpId = record.salePayload?.clientOperationId || record.salePayload?.client_operation_id;
-                }
-                markOperationCompleted(resolvedOpId, id);
-                store.delete(id);
-            };
-            getReq.onerror = () => {
-                markOperationCompleted(resolvedOpId, id);
-                store.delete(id);
-            };
-
-            transaction.oncomplete = () => {
-                db.close();
-                console.log('[Offline DB] Sale deleted from IndexedDB & LocalStorage:', id);
-                safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_sale', id } });
-                resolve();
-            };
-
-            transaction.onerror = () => {
-                db.close();
-                reject(transaction.error || new Error('Failed to delete from IndexedDB'));
-            };
-        });
-    } catch (err) {
-        markOperationCompleted(resolvedOpId, id);
-        console.warn('[Offline DB] IndexedDB delete fallback completed:', err);
-        safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_sale', id } });
-    }
+        saveLocalStorageQueue([]);
+    } catch {}
+    markOperationCompleted(resolvedOpId, id);
+    safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_sale', id } });
 }
 
 /**
- * Checks if there are pending offline sales in queue
+ * Checks if there are pending offline sales in queue (always false in 100% Online mode)
  */
 export async function hasOfflineSales(): Promise<boolean> {
-    const list = await getOfflineSales();
-    return list.length > 0;
+    return false;
 }
 
 /**
@@ -444,113 +261,42 @@ function saveLocalStorageActionsQueue(queue: OfflineAction[]): void {
 }
 
 /**
- * Saves a POS action to the offline action queue
+ * Offline mode permanently disabled (100% Online Atomic Cloud Architecture).
  */
 export async function saveOfflineAction(
-    type: string, 
-    url: string, 
-    method: 'POST' | 'PUT' | 'DELETE' | 'PATCH', 
-    payload: any, 
-    metadata?: any
+    _type: string, 
+    _url: string, 
+    _method: 'POST' | 'PUT' | 'DELETE' | 'PATCH', 
+    _payload: any, 
+    _metadata?: any
 ): Promise<OfflineAction> {
-    let currentUserId: number | string | undefined = metadata?.ownerUserId || payload?.user_id;
-    let currentUsername: string | undefined = metadata?.ownerUsername || payload?.user_name || payload?.username;
-    if ((!currentUserId || !currentUsername) && typeof window !== 'undefined') {
-        try {
-            const rawUser = localStorage.getItem('user');
-            if (rawUser) {
-                const parsed = JSON.parse(rawUser);
-                if (!currentUserId) currentUserId = parsed.id;
-                if (!currentUsername) currentUsername = parsed.username;
-            }
-        } catch (_) {}
-    }
-
-    const opId = payload?.clientOperationId || payload?.client_operation_id;
-    if (opId && isOperationCompleted(opId)) {
-        return {
-            id: `action_${Date.now()}`,
-            type,
-            url,
-            method,
-            payload,
-            metadata,
-            ownerUserId: currentUserId,
-            ownerUsername: currentUsername,
-            createdAt: new Date().toISOString()
-        };
-    }
-
-    const offlineAction: OfflineAction = {
-        id: `action_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-        type,
-        url,
-        method,
-        payload,
-        metadata,
-        ownerUserId: currentUserId,
-        ownerUsername: currentUsername,
-        createdAt: new Date().toISOString()
-    };
-
-    try {
-        const db = await openDB();
-        return new Promise((resolve, reject) => {
-            const transaction = db.transaction(ACTIONS_STORE_NAME, 'readwrite');
-            const store = transaction.objectStore(ACTIONS_STORE_NAME);
-            const request = store.put(offlineAction);
-
-            request.onsuccess = () => {
-                db.close();
-                console.log('[Offline DB] Action saved successfully to IndexedDB:', offlineAction.id, `(${type})`);
-                safeDispatchEvent('offline_queue_changed', { detail: { action: 'add_action', item: offlineAction } });
-                resolve(offlineAction);
-            };
-
-            request.onerror = () => {
-                db.close();
-                reject(request.error || new Error('Failed to save action to IndexedDB'));
-            };
-        });
-    } catch (err) {
-        console.warn('[Offline DB] IndexedDB action save failed, falling back to LocalStorage:', err);
-        const queue = getLocalStorageActionsQueue();
-        queue.push(offlineAction);
-        saveLocalStorageActionsQueue(queue);
-        safeDispatchEvent('offline_queue_changed', { detail: { action: 'add_action', item: offlineAction } });
-        return offlineAction;
-    }
+    throw new Error("Modo offline deshabilitado: se requiere conexión activa en línea con Cloud Firestore.");
 }
 
 /**
- * Retrieves all offline actions from the queue
+ * Retrieves offline actions: always purges any legacy queue remnants and returns [].
  */
 export async function getOfflineActions(): Promise<OfflineAction[]> {
-    let rawActions: OfflineAction[] = [];
-    try {
-        const db = await openDB();
-        rawActions = await new Promise<OfflineAction[]>((resolve, reject) => {
-            const transaction = db.transaction(ACTIONS_STORE_NAME, 'readonly');
-            const store = transaction.objectStore(ACTIONS_STORE_NAME);
-            const request = store.getAll();
-
-            request.onsuccess = () => {
-                db.close();
-                resolve(request.result || []);
-            };
-
-            request.onerror = () => {
-                db.close();
-                reject(request.error || new Error('Failed to fetch actions from IndexedDB'));
-            };
-        });
-    } catch (err) {
-        console.warn('[Offline DB] IndexedDB action fetch failed, using fallback:', err);
-        rawActions = getLocalStorageActionsQueue();
+    memoryActionsQueue = [];
+    if (typeof window !== 'undefined' && window.localStorage) {
+        try { localStorage.removeItem('gtr_offline_actions_queue'); } catch {}
     }
-
-    const completed = getCompletedOperations();
-    return rawActions.filter(a => a && a.id && !completed.has(a.id));
+    withTimeout((async () => {
+        try {
+            const db = await openDB();
+            if (db.objectStoreNames.contains(ACTIONS_STORE_NAME)) {
+                const tx = db.transaction(ACTIONS_STORE_NAME, 'readwrite');
+                tx.objectStore(ACTIONS_STORE_NAME).clear();
+                await new Promise<void>((res) => {
+                    tx.oncomplete = () => { try { db.close(); } catch {} res(); };
+                    tx.onerror = () => { try { db.close(); } catch {} res(); };
+                });
+            } else {
+                db.close();
+            }
+        } catch {}
+    })(), 250).catch(() => {});
+    return [];
 }
 
 /**
@@ -558,44 +304,15 @@ export async function getOfflineActions(): Promise<OfflineAction[]> {
  */
 export async function deleteOfflineAction(id: string): Promise<void> {
     markOperationCompleted(id, id);
-
-    try {
-        const queue = getLocalStorageActionsQueue();
-        const filtered = queue.filter(item => item.id !== id);
-        saveLocalStorageActionsQueue(filtered);
-    } catch {}
-
-    try {
-        const db = await openDB();
-        return new Promise((resolve, reject) => {
-            const transaction = db.transaction(ACTIONS_STORE_NAME, 'readwrite');
-            const store = transaction.objectStore(ACTIONS_STORE_NAME);
-            const request = store.delete(id);
-
-            request.onsuccess = () => {
-                db.close();
-                console.log('[Offline DB] Action deleted from IndexedDB & LocalStorage:', id);
-                safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_action', id } });
-                resolve();
-            };
-
-            request.onerror = () => {
-                db.close();
-                reject(request.error || new Error('Failed to delete action from IndexedDB'));
-            };
-        });
-    } catch (err) {
-        console.warn('[Offline DB] IndexedDB action delete fallback completed:', err);
-        safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_action', id } });
-    }
+    try { saveLocalStorageActionsQueue([]); } catch {}
+    safeDispatchEvent('offline_queue_changed', { detail: { action: 'delete_action', id } });
 }
 
 /**
- * Checks if there are pending offline actions in queue
+ * Checks if there are pending offline actions in queue (always false in 100% Online mode)
  */
 export async function hasOfflineActions(): Promise<boolean> {
-    const list = await getOfflineActions();
-    return list.length > 0;
+    return false;
 }
 
 export interface OfflineStats {

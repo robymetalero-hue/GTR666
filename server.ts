@@ -26,9 +26,10 @@ import {
 } from "./database.ts";
 import { hashPassword, verifyPassword, isPasswordHashed, getJwtSecret } from "./authSecurity.ts";
 import { normalizeProductName } from "./src/utils/productUtils.ts";
-import { pullFirestoreToLocal, pushLocalToFirestore, startPeriodicLedgerReconciliation, syncAfterWrite, pushAllLocalToFirestore, firestore, clearAllFirestoreAndLocalData, recordDeletion, deleteFromFirestore, reconcileCatalogStockWithLedger, getCollectionName, getSyncDeduplicationStats, shouldPushRecordToCloud, ensureCloudHydrated, syncSpecificProductsFromCloud } from "./firebaseSync.ts";
+import { pullFirestoreToLocal, pushLocalToFirestore, startPeriodicLedgerReconciliation, syncAfterWrite, pushAllLocalToFirestore, firestore, clearAllFirestoreAndLocalData, recordDeletion, deleteFromFirestore, reconcileCatalogStockWithLedger, getCollectionName, getSyncDeduplicationStats, shouldPushRecordToCloud, ensureCloudHydrated, syncSpecificProductsFromCloud, getCloudConnectionStatus, lastSyncedDigestCache } from "./firebaseSync.ts";
+import { runAtomicCloudOperation } from "./atomicOperation.ts";
 import { getProductForensicTimeline, auditEntireCatalog, searchProductsForAudit, generateForensicMarkdownReport, getAvailableAuditPeriods, auditDatabaseByPeriod, reconcileProductDiscrepancy } from "./forensicAuditEngine.ts";
-import { requestContextStorage, getRecentFirestoreLedger, getFirestoreLedgerStats, validateFirestoreWriteOperation } from "./firestoreIntegrityMiddleware.ts";
+import { requestContextStorage, getRecentFirestoreLedger, getFirestoreLedgerStats, validateFirestoreWriteOperation, type UserContext } from "./firestoreIntegrityMiddleware.ts";
 import { collection, getDocs, doc, getDoc, setDoc } from "firebase/firestore";
 import { GoogleGenAI, Modality, Type, type LiveServerMessage, type FunctionDeclaration } from "@google/genai";
 import { WebSocketServer } from "ws";
@@ -649,9 +650,18 @@ async function startServer() {
     return res.status(403).json({ error: 'Acceso denegado: se requieren privilegios de administrador.' });
   };
 
-  // Background Synchronization: Non-blocking background sync with a 5-minute cooldown
-  let lastMiddlewarePullTimestamp = Date.now();
-  const MIDDLEWARE_PULL_COOLDOWN_MS = 5 * 60 * 1000;
+  const extractUserContext = (req: any): UserContext => {
+    const v = req?.verifiedUser;
+    const a = req?.auditUser;
+    return {
+      userId: Number(v?.id ?? a?.userId ?? 0) || null,
+      userName: String(v?.username || a?.userName || 'anónimo'),
+      userRole: String(v?.role || a?.userRole || 'invitado'),
+      ipAddress: req?.ip,
+      userAgent: String(req?.headers?.['user-agent'] || ''),
+      isSystemDaemon: false
+    };
+  };
 
   app.use("/api", async (req, res, next) => {
     const isFastBypassRoute =
@@ -668,17 +678,6 @@ async function startServer() {
       } catch (_) {}
     }
 
-    if (
-      req.method === "GET" && 
-      !req.url.includes('/sync') && 
-      !isFastBypassRoute
-    ) {
-      const now = Date.now();
-      if (now - lastMiddlewarePullTimestamp > MIDDLEWARE_PULL_COOLDOWN_MS) {
-        lastMiddlewarePullTimestamp = now;
-        pullFirestoreToLocal().catch(() => {});
-      }
-    }
     next();
   });
 
@@ -875,18 +874,20 @@ async function startServer() {
     console.warn("WebSocket Server wss error encountered:", error?.message || String(error));
   });
 
-  // Ultra-fast Health & Ping endpoint for offline health detection & latency measurement
+  // Ultra-fast Health & Ping endpoint for online & cloud health detection & latency measurement
   app.get("/api/health", (req, res) => {
     const isSandbox = isCurrentContextSandbox();
     if (!isSandbox) {
       ensureCloudHydrated(0).catch(() => {});
     }
+    const cloudStatus = getCloudConnectionStatus();
     res.json({
       status: "ok",
       environment: isSandbox ? "sandbox" : "production",
       database: path.basename(getActiveDbPath()),
       timestamp: new Date().toISOString(),
-      server: "GTR POS Core Engine"
+      server: "GTR POS Core Engine",
+      ...cloudStatus
     });
   });
 
@@ -1318,7 +1319,7 @@ async function startServer() {
   });
 
   // REST API: Save and trigger forced push update signal to all live terminal devices
-  app.post("/api/settings/app-version", enforcePermission('admin_settings'), (req, res) => {
+  app.post("/api/settings/app-version", enforcePermission('admin_settings'), async (req, res) => {
     const { version, release_notes } = req.body;
     if (!version) {
       return res.status(400).json({ error: "Debe suministrar una versión válida." });
@@ -1326,35 +1327,50 @@ async function startServer() {
 
     try {
       const cleanVersion = String(version).trim().replace(/^v/i, "");
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('app_version', cleanVersion);
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('app_release_notes', release_notes || "");
-      const manifest = syncVersionManifestOnDisk(cleanVersion, release_notes || "");
-      
-      // Sync cloud databases too if applicable
-      syncAfterWrite("settings");
+      const cleanNotes = release_notes || "";
 
-      // Broadcast update message to all connected clients!
-      const pushMsg = JSON.stringify({
-        type: 'app_update',
-        version: cleanVersion,
-        buildTime: manifest.buildTime,
-        release_notes: release_notes || ""
-      });
+      const { response: respData } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { settingsKeys: ['app_version', 'app_release_notes'] },
+        executeLocal: () => {
+          const nowIso = getBoliviaISOString();
+          db.transaction(() => {
+            db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run('app_version', cleanVersion, nowIso);
+            db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run('app_release_notes', cleanNotes, nowIso);
+          })();
 
-      broadcastAlert(pushMsg);
-      wss.clients.forEach((client: any) => {
-        if (client.readyState === 1) { // OPEN
-          try {
-            client.send(pushMsg);
-          } catch (err) {
-            console.error("Failed to push update to socket client:", err);
-          }
+          const respPayload = { success: true, version: cleanVersion, buildTime: Date.now(), release_notes };
+          return {
+            response: respPayload,
+            syncMap: { settings: ['app_version', 'app_release_notes'] },
+            afterCommit: () => {
+              const manifest = syncVersionManifestOnDisk(cleanVersion, cleanNotes);
+              respPayload.buildTime = manifest.buildTime;
+              const pushMsg = JSON.stringify({
+                type: 'app_update',
+                version: cleanVersion,
+                buildTime: manifest.buildTime,
+                release_notes: cleanNotes
+              });
+              broadcastAlert(pushMsg);
+              wss.clients.forEach((client: any) => {
+                if (client.readyState === 1) {
+                  try {
+                    client.send(pushMsg);
+                  } catch (err) {
+                    console.error("Failed to push update to socket client:", err);
+                  }
+                }
+              });
+            }
+          };
         }
       });
 
-      res.json({ success: true, version: cleanVersion, buildTime: manifest.buildTime, release_notes });
+      res.json(respData);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -1736,10 +1752,13 @@ async function startServer() {
   });
 
   // Admin creating worker account with custom granular permissions
-  app.post("/api/users", enforcePermission('admin_users'), (req, res) => {
+  app.post("/api/users", enforcePermission('admin_users'), async (req, res) => {
     const { username, password, role, permissions, email } = req.body;
     try {
       const cleanUsername = String(username || '').toLowerCase().trim();
+      if (!cleanUsername) {
+        return res.status(400).json({ error: "El nombre de usuario es requerido." });
+      }
       if (cleanUsername === 'admin' || cleanUsername === 'roby') {
         return res.status(403).json({ error: "El nombre de usuario 'admin' o 'roby' está reservado exclusivamente para el Administrador Principal." });
       }
@@ -1748,40 +1767,51 @@ async function startServer() {
         return res.status(400).json({ error: "La contraseña es requerida para nuevos usuarios." });
       }
 
-      const securePassword = isPasswordHashed(password.trim()) ? password.trim() : hashPassword(password.trim());
-
-      const result = db.prepare('INSERT INTO users (username, password, role, permissions, email) VALUES (?, ?, ?, ?, ?)')
-        .run(cleanUsername, securePassword, role || 'vendedor', JSON.stringify(permissions || {}), email || null);
-      
-      // Audit user creation (Omit passwords for security)
-      try {
-        const auditUser = (req as any).auditUser || {};
-        insertSystemAuditLog({
-          eventType: 'creacion_usuario',
-          category: 'usuarios',
-          module: 'usuarios',
-          action: 'Creación de nuevo usuario',
-          severity: 'warning',
-          entityType: 'usuario',
-          entityId: result.lastInsertRowid,
-          entityName: cleanUsername,
-          userId: auditUser.userId,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole,
-          affectedUserId: result.lastInsertRowid,
-          affectedUserName: cleanUsername,
-          reason: req.body.reason || 'Creación manual de cuenta de usuario',
-          afterData: { username: cleanUsername, role, email, permissions },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log user creation audit:", auditErr.message);
+      const existingUser = db.prepare('SELECT id FROM users WHERE LOWER(trim(username)) = ?').get(cleanUsername) as any;
+      if (existingUser) {
+        return res.status(400).json({ error: "El usuario ya existe o los parámetros son incorrectos." });
       }
 
-      syncAfterWrite("users");
-      res.json({ success: true, id: result.lastInsertRowid });
+      const securePassword = isPasswordHashed(password.trim()) ? password.trim() : hashPassword(password.trim());
+      const auditUser = (req as any).auditUser || {};
+
+      const { response: userResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        executeLocal: () => {
+          ensureSafeAutoincrementSequence(db, ['users']);
+          const result = db.prepare('INSERT INTO users (username, password, role, permissions, email) VALUES (?, ?, ?, ?, ?)')
+            .run(cleanUsername, securePassword, role || 'vendedor', JSON.stringify(permissions || {}), email || null);
+          const newUserId = Number(result.lastInsertRowid);
+
+          return {
+            response: { success: true, id: newUserId },
+            syncMap: { users: [newUserId] },
+            sysAuditLogs: [{
+              eventType: 'creacion_usuario',
+              category: 'usuarios',
+              module: 'usuarios',
+              action: 'Creación de nuevo usuario',
+              severity: 'warning',
+              entityType: 'usuario',
+              entityId: newUserId,
+              entityName: cleanUsername,
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              affectedUserId: newUserId,
+              affectedUserName: cleanUsername,
+              reason: req.body.reason || 'Creación manual de cuenta de usuario',
+              afterData: { username: cleanUsername, role: role || 'vendedor', email: email || null, permissions: permissions || {} },
+              status: 'success'
+            }]
+          };
+        }
+      });
+
+      res.json(userResp);
     } catch (e: any) {
-      res.status(400).json({ error: "El usuario ya existe o los parámetros son incorrectos." });
+      const status = Number(e?.statusCode) || 400;
+      res.status(status).json({ error: status === 503 ? e.message : "El usuario ya existe o los parámetros son incorrectos." });
     }
   });
 
@@ -1795,7 +1825,7 @@ async function startServer() {
   });
 
   // Admin updating worker or user account
-  app.put("/api/users/:id", (req, res) => {
+  app.put("/api/users/:id", async (req, res) => {
     const { id } = req.params;
     const { username, password, role, permissions, email } = req.body;
     try {
@@ -1818,6 +1848,7 @@ async function startServer() {
       const isReqMainAdmin = isMainAdmin(requesterUser) || String(requesterId) === String(targetUser.id) && isMainAdmin(targetUser);
       const isTargetMainAdmin = isMainAdmin(targetUser);
       const isReqAdmin = isReqMainAdmin || requesterRole === 'admin' || requesterRole === 'administrador' || requesterRole === 'propietario';
+      const numericTargetId = Number(targetUser.id);
 
       // CRITICAL SECURITY RULE: The Main Administrator is untouchable by secondary admins
       if (isTargetMainAdmin) {
@@ -1847,11 +1878,20 @@ async function startServer() {
         const preservedRole = targetUser.role || 'propietario';
         const finalEmail = email !== undefined ? (email || null) : (targetUser.email || null);
 
-        db.prepare('UPDATE users SET username = ?, password = ?, role = ?, permissions = ?, email = ? WHERE id = ?')
-          .run(targetUser.username, finalPassword, preservedRole, JSON.stringify(fullPermissions), finalEmail, id);
+        const { response: mainAdminResp } = await runAtomicCloudOperation({
+          userContext: extractUserContext(req),
+          watchSnapshots: { users: [numericTargetId] },
+          executeLocal: () => {
+            db.prepare('UPDATE users SET username = ?, password = ?, role = ?, permissions = ?, email = ? WHERE id = ?')
+              .run(targetUser.username, finalPassword, preservedRole, JSON.stringify(fullPermissions), finalEmail, id);
+            return {
+              response: { success: true, message: "Cuenta de Administrador Principal actualizada correctamente manteniendo acceso total." },
+              syncMap: { users: [numericTargetId] }
+            };
+          }
+        });
 
-        syncAfterWrite("users");
-        return res.json({ success: true, message: "Cuenta de Administrador Principal actualizada correctamente manteniendo acceso total." });
+        return res.json(mainAdminResp);
       }
 
       // If not self-updating and not admin, enforce admin_users permission
@@ -1893,55 +1933,60 @@ async function startServer() {
         : (targetUser.permissions || "{}");
       const finalEmail = (email !== undefined) ? email : targetUser.email;
       const finalUsername = (username && username.trim()) ? lowerNewUsername : targetUser.username;
+      const auditUser = (req as any).auditUser || {};
+      const safeOldUser = oldUser ? {
+        id: oldUser.id,
+        username: oldUser.username,
+        role: oldUser.role,
+        email: oldUser.email,
+        permissions: oldUser.permissions
+      } : null;
 
-      db.prepare('UPDATE users SET username = ?, password = ?, role = ?, permissions = ?, email = ? WHERE id = ?')
-        .run(finalUsername, finalPassword, finalRole, finalPermissions, finalEmail, id);
-      
-      // Audit user modification (Omit passwords for security)
-      try {
-        const auditUser = (req as any).auditUser || {};
-        const safeOldUser = oldUser ? {
-          id: oldUser.id,
-          username: oldUser.username,
-          role: oldUser.role,
-          email: oldUser.email,
-          permissions: oldUser.permissions
-        } : null;
-        insertSystemAuditLog({
-          eventType: 'modificacion_usuario',
-          category: 'usuarios',
-          module: 'usuarios',
-          action: 'Modificación de usuario',
-          severity: 'warning',
-          entityType: 'usuario',
-          entityId: id,
-          entityName: lowerNewUsername,
-          userId: auditUser.userId,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole,
-          affectedUserId: id,
-          affectedUserName: lowerNewUsername,
-          reason: req.body.reason || 'Modificación manual de cuenta/permisos de usuario',
-          beforeData: safeOldUser,
-          afterData: { username: lowerNewUsername, role: finalRole, email: finalEmail, permissions: JSON.parse(finalPermissions || "{}") },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log user update audit:", auditErr.message);
-      }
+      const { response: updateResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { users: [numericTargetId] },
+        executeLocal: () => {
+          db.prepare('UPDATE users SET username = ?, password = ?, role = ?, permissions = ?, email = ? WHERE id = ?')
+            .run(finalUsername, finalPassword, finalRole, finalPermissions, finalEmail, id);
 
-      syncAfterWrite("users");
-      res.json({ success: true });
+          return {
+            response: { success: true },
+            syncMap: { users: [numericTargetId] },
+            sysAuditLogs: [{
+              eventType: 'modificacion_usuario',
+              category: 'usuarios',
+              module: 'usuarios',
+              action: 'Modificación de usuario',
+              severity: 'warning',
+              entityType: 'usuario',
+              entityId: id,
+              entityName: lowerNewUsername,
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              affectedUserId: id,
+              affectedUserName: lowerNewUsername,
+              reason: req.body.reason || 'Modificación manual de cuenta/permisos de usuario',
+              beforeData: safeOldUser,
+              afterData: { username: lowerNewUsername, role: finalRole, email: finalEmail, permissions: JSON.parse(finalPermissions || "{}") },
+              status: 'success'
+            }]
+          };
+        }
+      });
+
+      res.json(updateResp);
     } catch (e: any) {
-      res.status(400).json({ error: "Error al actualizar el usuario: " + e.message });
+      const status = Number(e?.statusCode) || 400;
+      res.status(status).json({ error: status === 503 ? e.message : ("Error al actualizar el usuario: " + e.message) });
     }
   });
 
   // Admin deleting worker or user account
-  app.delete("/api/users/:id", enforcePermission('admin_users'), (req, res) => {
+  app.delete("/api/users/:id", enforcePermission('admin_users'), async (req, res) => {
     const { id } = req.params;
     try {
-      const targetUser = db.prepare('SELECT id, username FROM users WHERE id = ?').get(id) as any;
+      const targetUser = db.prepare('SELECT id, username, role, email, permissions FROM users WHERE id = ?').get(id) as any;
       if (!targetUser) {
         return res.status(404).json({ error: "El usuario a eliminar no existe." });
       }
@@ -1950,39 +1995,47 @@ async function startServer() {
         return res.status(403).json({ error: "Acceso denegado: El Administrador Principal es la pieza clave del sistema y no puede ser eliminado bajo ninguna circunstancia." });
       }
 
-      const oldUser = db.prepare('SELECT id, username, role, email, permissions FROM users WHERE id = ?').get(id) as any;
+      const numericTargetId = Number(targetUser.id);
+      const auditUser = (req as any).auditUser || {};
 
-      db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      const { response: delResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { users: [numericTargetId] },
+        executeLocal: () => {
+          db.prepare('DELETE FROM users WHERE id = ?').run(id);
+          recordDeletion("users", numericTargetId);
 
-      // Audit user deletion
-      try {
-        const auditUser = (req as any).auditUser || {};
-        insertSystemAuditLog({
-          eventType: 'eliminacion_usuario',
-          category: 'usuarios',
-          module: 'usuarios',
-          action: 'Eliminación de usuario',
-          severity: 'critical',
-          entityType: 'usuario',
-          entityId: id,
-          entityName: targetUser.username,
-          userId: auditUser.userId,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole,
-          affectedUserId: id,
-          affectedUserName: targetUser.username,
-          reason: req.body?.reason || 'Eliminación de usuario desde el panel de administración',
-          beforeData: oldUser ? { ...oldUser, permissions: JSON.parse(oldUser.permissions || "{}") } : null,
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log user deletion audit:", auditErr.message);
-      }
+          return {
+            response: { success: true },
+            syncMap: {},
+            deleteMap: { users: [numericTargetId] },
+            deletedRecordsRollback: [{ table_name: 'users', record_id: String(numericTargetId) }],
+            sysAuditLogs: [{
+              eventType: 'eliminacion_usuario',
+              category: 'usuarios',
+              module: 'usuarios',
+              action: 'Eliminación de usuario',
+              severity: 'critical',
+              entityType: 'usuario',
+              entityId: id,
+              entityName: targetUser.username,
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              affectedUserId: id,
+              affectedUserName: targetUser.username,
+              reason: req.body?.reason || 'Eliminación de usuario desde el panel de administración',
+              beforeData: { ...targetUser, permissions: JSON.parse(targetUser.permissions || "{}") },
+              status: 'success'
+            }]
+          };
+        }
+      });
 
-      syncAfterWrite("users");
-      res.json({ success: true });
+      res.json(delResp);
     } catch (e: any) {
-      res.status(400).json({ error: "Error al eliminar el usuario: " + e.message });
+      const status = Number(e?.statusCode) || 400;
+      res.status(status).json({ error: status === 503 ? e.message : ("Error al eliminar el usuario: " + e.message) });
     }
   });
 
@@ -3421,7 +3474,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/products", enforcePermission('add_products'), (req, res) => {
+  app.post("/api/products", enforcePermission('add_products'), async (req, res) => {
     const { name, category, sku, stock, price_unit, price_bulk, price_cost, stock_alarm, image, clientOperationId, forceCreate } = req.body;
     if (!name || !name.trim() || !sku || !sku.trim() || !category || !category.trim()) {
       return res.status(400).json({ error: "El nombre, SKU y categoría son obligatorios." });
@@ -3507,98 +3560,112 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
     try {
       const nowIso = getBoliviaISOString();
-      
-      const responseData = db.transaction(() => {
-        if (clientOpId && typeof clientOpId === 'string') {
-          const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(clientOpId) as any;
-          if (existingOp && existingOp.response_body) {
-            if (existingOp.payload_hash && existingOp.payload_hash !== productPayloadHash) {
-              const conflictErr = new Error("CONFLICT_409");
-              (conflictErr as any).statusCode = 409;
-              throw conflictErr;
+      const auditUser = (req as any).auditUser || {};
+
+      const { response: responseData } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOpId ? String(clientOpId) : null,
+        executeLocal: () => {
+          return db.transaction(() => {
+            if (clientOpId && typeof clientOpId === 'string') {
+              const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(clientOpId) as any;
+              if (existingOp && existingOp.response_body) {
+                if (existingOp.payload_hash && existingOp.payload_hash !== productPayloadHash) {
+                  const conflictErr = new Error("CONFLICT_409");
+                  (conflictErr as any).statusCode = 409;
+                  throw conflictErr;
+                }
+                return {
+                  isDuplicate: true,
+                  response: { ...JSON.parse(existingOp.response_body), isDuplicate: true },
+                  syncMap: {}
+                };
+              }
             }
-            return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
-          }
+
+            const result = db.prepare('INSERT INTO products (name, category, sku, stock, price_unit, price_bulk, price_cost, stock_alarm, image, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(trimmedName, trimmedCategory, trimmedSku, safeStock, safePriceUnit, safePriceBulk, safePriceCost, safeStockAlarm, image || null, nowIso);
+            const newProdId = result.lastInsertRowid;
+
+            let invLogId: any = null;
+            if (safeStock > 0) {
+              const normUserId = auditUser.userId || 1;
+              const normUsername = auditUser.userName || 'admin';
+              const invRes = db.prepare(`
+                INSERT INTO inventory_audit_logs 
+                (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, 'Stock Inicial', 'Registro inicial al crear producto', ?)
+              `).run(
+                newProdId,
+                trimmedName,
+                trimmedSku,
+                safeStock,
+                safePriceCost,
+                normUserId,
+                normUsername,
+                nowIso
+              );
+              invLogId = invRes.lastInsertRowid;
+            }
+
+            const syncMap: Record<string, any[]> = {
+              products: [newProdId]
+            };
+            if (invLogId) syncMap.inventory_audit_logs = [invLogId];
+
+            const resPayload = { success: true, id: newProdId };
+            if (clientOpId && typeof clientOpId === 'string') {
+              db.prepare(`
+                INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'product_creation', ?, ?, 'completed', ?)
+              `).run(clientOpId, productPayloadHash, JSON.stringify(resPayload), nowIso);
+            }
+
+            const sysAuditLogs = [{
+              eventType: 'creacion_producto',
+              category: 'productos',
+              module: 'inventario',
+              action: `Creación de nuevo producto: ${trimmedName} con stock inicial de ${safeStock}`,
+              severity: 'info',
+              entityType: 'producto',
+              entityId: newProdId,
+              entityName: trimmedName,
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              quantityBefore: 0,
+              quantityChanged: safeStock,
+              quantityAfter: safeStock,
+              priceBefore: 0,
+              priceAfter: safePriceUnit,
+              reason: 'Creación inicial de producto',
+              afterData: { name: trimmedName, category: trimmedCategory, sku: trimmedSku, stock: safeStock, price_unit: safePriceUnit, price_bulk: safePriceBulk, price_cost: safePriceCost, stock_alarm: safeStockAlarm },
+              relatedProductId: newProdId,
+              status: 'success'
+            }];
+
+            return {
+              isDuplicate: false,
+              response: resPayload,
+              syncMap,
+              sysAuditLogs,
+              afterCommit: () => {
+                incrementCatalogVersion();
+                incrementInventoryVersion();
+                checkAndNotifyLowStock(newProdId);
+              }
+            };
+          })();
         }
-
-        const result = db.prepare('INSERT INTO products (name, category, sku, stock, price_unit, price_bulk, price_cost, stock_alarm, image, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(trimmedName, trimmedCategory, trimmedSku, safeStock, safePriceUnit, safePriceBulk, safePriceCost, safeStockAlarm, image || null, nowIso);
-        
-        const newProdId = result.lastInsertRowid;
-
-        // Audit creation
-        const auditUser = (req as any).auditUser || {};
-        const sysLogId = insertSystemAuditLog({
-          eventType: 'creacion_producto',
-          category: 'productos',
-          module: 'inventario',
-          action: `Creación de nuevo producto: ${trimmedName} con stock inicial de ${safeStock}`,
-          severity: 'info',
-          entityType: 'producto',
-          entityId: newProdId,
-          entityName: trimmedName,
-          userId: auditUser.userId,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole,
-          quantityBefore: 0,
-          quantityChanged: safeStock,
-          quantityAfter: safeStock,
-          priceBefore: 0,
-          priceAfter: safePriceUnit,
-          reason: 'Creación inicial de producto',
-          afterData: { name: trimmedName, category: trimmedCategory, sku: trimmedSku, stock: safeStock, price_unit: safePriceUnit, price_bulk: safePriceBulk, price_cost: safePriceCost, stock_alarm: safeStockAlarm },
-          relatedProductId: newProdId,
-          status: 'success'
-        });
-
-        let invLogId: any = null;
-        if (safeStock > 0) {
-          const normUserId = auditUser.userId || 1;
-          const normUsername = auditUser.userName || 'admin';
-          const invRes = db.prepare(`
-            INSERT INTO inventory_audit_logs 
-            (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-            VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, 'Stock Inicial', 'Registro inicial al crear producto', ?)
-          `).run(
-            newProdId, 
-            trimmedName, 
-            trimmedSku, 
-            safeStock, 
-            safePriceCost, 
-            normUserId, 
-            normUsername,
-            getBoliviaISOString()
-          );
-          invLogId = invRes.lastInsertRowid;
-        }
-
-        const syncMap: Record<string, any[]> = {
-          products: [newProdId]
-        };
-        if (sysLogId) syncMap.system_audit_logs = [sysLogId];
-        if (invLogId) syncMap.inventory_audit_logs = [invLogId];
-
-        syncAfterWrite(syncMap);
-        incrementCatalogVersion();
-        incrementInventoryVersion();
-        checkAndNotifyLowStock(newProdId);
-
-        const resPayload = { success: true, id: newProdId };
-
-        if (clientOpId && typeof clientOpId === 'string') {
-          db.prepare(`
-            INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'product_creation', ?, ?, 'completed', ?)
-          `).run(clientOpId, productPayloadHash, JSON.stringify(resPayload), nowIso);
-        }
-
-        return resPayload;
-      })();
+      });
 
       res.json(responseData);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación ya fue utilizada con datos diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       console.error("[Create Product Error]:", e);
       res.status(400).json({ error: e.message || "SKU duplicado o campos incorrectos." });
@@ -3645,216 +3712,208 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         normNameMap.set(normalizeProductName(prod.name), prod);
       }
 
-      let inserted = 0;
-      let updated = 0;
-      let skipped = 0;
-
-      const productIdsToSync: any[] = [];
-      const inventoryAuditLogIds: any[] = [];
-      const systemAuditLogIds: any[] = [];
-
       const auditUser = (req as any).auditUser || {};
       const normUserId = auditUser.userId || 1;
       const normUsername = auditUser.userName || 'admin';
       const normUserRole = auditUser.userRole || 'admin';
 
-      const transaction = db.transaction(() => {
-        for (const p of products) {
-          const sku = String(p.sku || '').trim();
-          const name = String(p.name || '').trim();
-          const category = String(p.category || 'Varios').trim();
-          
-          if (!name) {
-            skipped++;
-            continue;
-          }
+      const { response: bulkResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { products: 'all' },
+        executeLocal: () => {
+          let inserted = 0;
+          let updated = 0;
+          let skipped = 0;
 
-          const stock = Math.max(0, Number(p.stock || 0));
-          const price_unit = Math.max(0, Number(p.price_unit || 0));
-          const price_bulk = Math.max(0, Number(p.price_bulk || 0));
-          const price_cost = Math.max(0, Number(p.price_cost !== undefined ? p.price_cost : (price_unit ? price_unit * 0.6 : 0)));
-          const stock_alarm = Math.max(0, Number(p.stock_alarm || 0));
+          const productIdsToSync: any[] = [];
+          const inventoryAuditLogIds: any[] = [];
+          const sysAuditLogs: any[] = [];
 
-          // 1. Check if product already exists by exact SKU OR by normalized Name
-          let existing: any = null;
-          if (sku) {
-            existing = selectBySkuStmt.get(sku.toLowerCase()) as any;
-          }
-          const normName = normalizeProductName(name);
-          if (!existing && normNameMap.has(normName)) {
-            existing = normNameMap.get(normName);
-          }
+          db.transaction(() => {
+            const currentExisting = db.prepare('SELECT id, name, sku, stock, price_cost, price_unit FROM products').all() as any[];
+            const localNormMap = new Map<string, any>();
+            for (const ep of currentExisting) {
+              localNormMap.set(normalizeProductName(ep.name), ep);
+            }
 
-          if (existing) {
-            if (behavior === 'skip') {
-              skipped++;
-            } else if (behavior === 'overwrite') {
-              const prevStock = Number(existing.stock || 0);
-              const prevPriceUnit = Number(existing.price_unit || 0);
-              overwriteStmt.run(name, category, stock, price_unit, price_bulk, price_cost, stock_alarm, getBoliviaISOString(), existing.id);
-              updated++;
-              productIdsToSync.push(existing.id);
+            for (const p of products) {
+              const sku = String(p.sku || '').trim();
+              const name = String(p.name || '').trim();
+              const category = String(p.category || 'Varios').trim();
 
-              // Update in-memory map in case next rows reference the same name
-              existing.name = name;
-              existing.stock = stock;
-              normNameMap.set(normName, existing);
-
-              const diff = stock - prevStock;
-              if (diff !== 0) {
-                const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-                const absQty = Math.abs(diff);
-                const invRes = db.prepare(`
-                  INSERT INTO inventory_audit_logs 
-                  (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Importación Masiva', 'Ajuste de stock por sobreescritura de importación masiva', ?)
-                `).run(existing.id, name, existing.sku || sku, logType, absQty, price_cost, normUserId, normUsername, getBoliviaISOString());
-                inventoryAuditLogIds.push(invRes.lastInsertRowid);
-
-                // System Audit
-                try {
-                  const sysLogId = insertSystemAuditLog({
-                    eventType: logType,
-                    category: 'inventario',
-                    module: 'inventario',
-                    action: 'Ajuste por Importación Overwrite',
-                    severity: 'info',
-                    entityType: 'producto',
-                    entityId: existing.id,
-                    entityName: name,
-                    userId: normUserId,
-                    userName: normUsername,
-                    userRole: normUserRole,
-                    quantityBefore: prevStock,
-                    quantityChanged: diff,
-                    quantityAfter: stock,
-                    priceBefore: prevPriceUnit,
-                    priceAfter: price_unit,
-                    reason: 'Ajuste de stock por sobreescritura de importación masiva',
-                    relatedProductId: existing.id,
-                    status: 'success'
-                  });
-                  if (sysLogId) systemAuditLogIds.push(sysLogId);
-                } catch (auditErr: any) {
-                  console.warn("[Audit Error] Failed to log overwrite audit:", auditErr.message);
-                }
+              if (!name) {
+                skipped++;
+                continue;
               }
-            } else {
-              // Default to 'update_stock': add new stock to existing
-              updateStockStmt.run(stock, getBoliviaISOString(), existing.id);
-              updated++;
-              productIdsToSync.push(existing.id);
 
-              const oldStock = existing.stock;
-              existing.stock = oldStock + stock;
-              normNameMap.set(normName, existing);
+              const stock = Math.max(0, Number(p.stock || 0));
+              const price_unit = Math.max(0, Number(p.price_unit || 0));
+              const price_bulk = Math.max(0, Number(p.price_bulk || 0));
+              const price_cost = Math.max(0, Number(p.price_cost !== undefined ? p.price_cost : (price_unit ? price_unit * 0.6 : 0)));
+              const stock_alarm = Math.max(0, Number(p.stock_alarm || 0));
 
-              if (stock > 0) {
-                const invRes = db.prepare(`
-                  INSERT INTO inventory_audit_logs 
-                  (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-                  VALUES (?, ?, ?, 'ajuste_incremento', ?, ?, ?, ?, 'Importación Masiva', 'Incremento de stock por importación masiva', ?)
-                `).run(existing.id, existing.name, existing.sku || sku, stock, price_cost, normUserId, normUsername, getBoliviaISOString());
-                inventoryAuditLogIds.push(invRes.lastInsertRowid);
+              let existing: any = null;
+              if (sku) {
+                existing = selectBySkuStmt.get(sku.toLowerCase()) as any;
+              }
+              const normName = normalizeProductName(name);
+              if (!existing && localNormMap.has(normName)) {
+                existing = localNormMap.get(normName);
+              }
 
-                // System Audit
-                try {
-                  const sysLogId = insertSystemAuditLog({
-                    eventType: 'ajuste_incremento',
-                    category: 'inventario',
-                    module: 'inventario',
-                    action: 'Ajuste por Importación Adición',
-                    severity: 'info',
-                    entityType: 'producto',
-                    entityId: existing.id,
-                    entityName: existing.name,
-                    userId: normUserId,
-                    userName: normUsername,
-                    userRole: normUserRole,
-                    quantityBefore: oldStock,
-                    quantityChanged: stock,
-                    quantityAfter: oldStock + stock,
-                    priceBefore: existing.price_unit,
-                    priceAfter: existing.price_unit,
-                    reason: 'Incremento de stock por importación masiva',
-                    relatedProductId: existing.id,
-                    status: 'success'
-                  });
-                  if (sysLogId) systemAuditLogIds.push(sysLogId);
-                } catch (auditErr: any) {
-                  console.warn("[Audit Error] Failed to log addition audit:", auditErr.message);
+              if (existing) {
+                if (behavior === 'skip') {
+                  skipped++;
+                } else if (behavior === 'overwrite') {
+                  const prevStock = Number(existing.stock || 0);
+                  const prevPriceUnit = Number(existing.price_unit || 0);
+                  overwriteStmt.run(name, category, stock, price_unit, price_bulk, price_cost, stock_alarm, getBoliviaISOString(), existing.id);
+                  updated++;
+                  productIdsToSync.push(existing.id);
+
+                  existing.name = name;
+                  existing.stock = stock;
+                  localNormMap.set(normName, existing);
+
+                  const diff = stock - prevStock;
+                  if (diff !== 0) {
+                    const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+                    const absQty = Math.abs(diff);
+                    const invRes = db.prepare(`
+                      INSERT INTO inventory_audit_logs 
+                      (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Importación Masiva', 'Ajuste de stock por sobreescritura de importación masiva', ?)
+                    `).run(existing.id, name, existing.sku || sku, logType, absQty, price_cost, normUserId, normUsername, getBoliviaISOString());
+                    inventoryAuditLogIds.push(invRes.lastInsertRowid);
+
+                    sysAuditLogs.push({
+                      eventType: logType,
+                      category: 'inventario',
+                      module: 'inventario',
+                      action: 'Ajuste por Importación Overwrite',
+                      severity: 'info',
+                      entityType: 'producto',
+                      entityId: existing.id,
+                      entityName: name,
+                      userId: normUserId,
+                      userName: normUsername,
+                      userRole: normUserRole,
+                      quantityBefore: prevStock,
+                      quantityChanged: diff,
+                      quantityAfter: stock,
+                      priceBefore: prevPriceUnit,
+                      priceAfter: price_unit,
+                      reason: 'Ajuste de stock por sobreescritura de importación masiva',
+                      relatedProductId: existing.id,
+                      status: 'success'
+                    });
+                  }
+                } else {
+                  updateStockStmt.run(stock, getBoliviaISOString(), existing.id);
+                  updated++;
+                  productIdsToSync.push(existing.id);
+
+                  const oldStock = existing.stock;
+                  existing.stock = oldStock + stock;
+                  localNormMap.set(normName, existing);
+
+                  if (stock > 0) {
+                    const invRes = db.prepare(`
+                      INSERT INTO inventory_audit_logs 
+                      (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                      VALUES (?, ?, ?, 'ajuste_incremento', ?, ?, ?, ?, 'Importación Masiva', 'Incremento de stock por importación masiva', ?)
+                    `).run(existing.id, existing.name, existing.sku || sku, stock, price_cost, normUserId, normUsername, getBoliviaISOString());
+                    inventoryAuditLogIds.push(invRes.lastInsertRowid);
+
+                    sysAuditLogs.push({
+                      eventType: 'ajuste_incremento',
+                      category: 'inventario',
+                      module: 'inventario',
+                      action: 'Ajuste por Importación Adición',
+                      severity: 'info',
+                      entityType: 'producto',
+                      entityId: existing.id,
+                      entityName: existing.name,
+                      userId: normUserId,
+                      userName: normUsername,
+                      userRole: normUserRole,
+                      quantityBefore: oldStock,
+                      quantityChanged: stock,
+                      quantityAfter: oldStock + stock,
+                      priceBefore: existing.price_unit,
+                      priceAfter: existing.price_unit,
+                      reason: 'Incremento de stock por importación masiva',
+                      relatedProductId: existing.id,
+                      status: 'success'
+                    });
+                  }
                 }
+              } else {
+                const finalSku = sku || ("AUTO-" + Math.floor(100000 + Math.random() * 900000));
+                const result = insertStmt.run(name, category, finalSku, stock, price_unit, price_bulk, price_cost, stock_alarm);
+                inserted++;
+                const newProdId = result.lastInsertRowid;
+                productIdsToSync.push(newProdId);
+
+                const newEntry = { id: newProdId, name, sku: finalSku, stock, price_cost, price_unit };
+                localNormMap.set(normName, newEntry);
+
+                if (stock > 0) {
+                  const invRes = db.prepare(`
+                    INSERT INTO inventory_audit_logs 
+                    (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                    VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, 'Stock Inicial', 'Registro inicial por importación masiva', ?)
+                  `).run(newProdId, name, finalSku, stock, price_cost, normUserId, normUsername, getBoliviaISOString());
+                  inventoryAuditLogIds.push(invRes.lastInsertRowid);
+                }
+
+                sysAuditLogs.push({
+                  eventType: 'creacion_producto',
+                  category: 'productos',
+                  module: 'inventario',
+                  action: 'Creación por Importación Masiva',
+                  severity: 'info',
+                  entityType: 'producto',
+                  entityId: newProdId,
+                  entityName: name,
+                  userId: normUserId,
+                  userName: normUsername,
+                  userRole: normUserRole,
+                  quantityBefore: 0,
+                  quantityChanged: stock,
+                  quantityAfter: stock,
+                  priceBefore: 0,
+                  priceAfter: price_unit,
+                  reason: 'Creación de nuevo producto por importación masiva',
+                  relatedProductId: newProdId,
+                  status: 'success'
+                });
               }
             }
-          } else {
-            const finalSku = sku || ("AUTO-" + Math.floor(100000 + Math.random() * 900000));
-            const result = insertStmt.run(name, category, finalSku, stock, price_unit, price_bulk, price_cost, stock_alarm);
-            inserted++;
-            const newProdId = result.lastInsertRowid;
-            productIdsToSync.push(newProdId);
+          })();
 
-            // Register in in-memory map to prevent duplicates within the same batch
-            const newEntry = { id: newProdId, name, sku: finalSku, stock, price_cost, price_unit };
-            normNameMap.set(normName, newEntry);
+          const syncMap: Record<string, any[]> = {
+            products: productIdsToSync
+          };
+          if (inventoryAuditLogIds.length > 0) syncMap.inventory_audit_logs = inventoryAuditLogIds;
 
-            if (stock > 0) {
-              const invRes = db.prepare(`
-                INSERT INTO inventory_audit_logs 
-                (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-                VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, 'Stock Inicial', 'Registro inicial por importación masiva', ?)
-              `).run(newProdId, name, finalSku, stock, price_cost, normUserId, normUsername, getBoliviaISOString());
-              inventoryAuditLogIds.push(invRes.lastInsertRowid);
+          return {
+            response: { success: true, inserted, updated, skipped },
+            syncMap,
+            sysAuditLogs,
+            afterCommit: () => {
+              incrementCatalogVersion();
+              incrementInventoryVersion();
             }
-
-            // System Audit
-            try {
-              const sysLogId = insertSystemAuditLog({
-                eventType: 'creacion_producto',
-                category: 'productos',
-                module: 'inventario',
-                action: 'Creación por Importación Masiva',
-                severity: 'info',
-                entityType: 'producto',
-                entityId: newProdId,
-                entityName: name,
-                userId: normUserId,
-                userName: normUsername,
-                userRole: normUserRole,
-                quantityBefore: 0,
-                quantityChanged: stock,
-                quantityAfter: stock,
-                priceBefore: 0,
-                priceAfter: price_unit,
-                reason: 'Creación de nuevo producto por importación masiva',
-                relatedProductId: newProdId,
-                status: 'success'
-              });
-              if (sysLogId) systemAuditLogIds.push(sysLogId);
-            } catch (auditErr: any) {
-              console.warn("[Audit Error] Failed to log creation audit:", auditErr.message);
-            }
-          }
+          };
         }
       });
 
-      transaction();
-
-      // Build specific sync map and trigger syncAfterWrite
-      const syncMap: Record<string, any[]> = {
-        products: productIdsToSync
-      };
-      if (inventoryAuditLogIds.length > 0) {
-        syncMap.inventory_audit_logs = inventoryAuditLogIds;
-      }
-      if (systemAuditLogIds.length > 0) {
-        syncMap.system_audit_logs = systemAuditLogIds;
-      }
-
-      syncAfterWrite(syncMap);
-      incrementCatalogVersion();
-      incrementInventoryVersion();
-      res.json({ success: true, inserted, updated, skipped });
+      res.json(bulkResp);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       console.error("Bulk import error:", e);
       res.status(500).json({ error: e.message });
     }
@@ -3975,124 +4034,150 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const nowIso = getBoliviaISOString();
       const auditUser = (req as any).auditUser || {};
       const reasonText = req.body.reason || req.body.notes || 'Modificación manual desde panel de inventario';
-      let invLogId: any = null;
-      let sysLogId: any = null;
 
-      // F10: Atomic transaction encapsulating product update and audit logs
-      db.transaction(() => {
-        db.prepare('UPDATE products SET name = ?, category = ?, sku = ?, stock = ?, price_unit = ?, price_bulk = ?, price_cost = ?, stock_alarm = ?, image = ?, updated_at = ? WHERE id = ?')
-          .run(name.trim(), category.trim(), sku.trim(), safeStock, safePriceUnit, safePriceBulk, safePriceCost, safeStockAlarm, image !== undefined ? image : null, nowIso, id);
+      await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { products: [Number(id)] },
+        executeLocal: () => {
+          let invLogId: any = null;
+          db.transaction(() => {
+            db.prepare('UPDATE products SET name = ?, category = ?, sku = ?, stock = ?, price_unit = ?, price_bulk = ?, price_cost = ?, stock_alarm = ?, image = ?, updated_at = ? WHERE id = ?')
+              .run(name.trim(), category.trim(), sku.trim(), safeStock, safePriceUnit, safePriceBulk, safePriceCost, safeStockAlarm, image !== undefined ? image : null, nowIso, id);
 
-        if (diff !== 0) {
-          const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-          const absQty = Math.abs(diff);
-          const normUserId = auditUser.userId || user_id || 1;
-          const normUsername = auditUser.userName || username || 'admin';
-          const invRes = db.prepare(`
-            INSERT INTO inventory_audit_logs 
-            (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(id, name.trim(), sku.trim(), logType, absQty, safePriceCost, normUserId, normUsername, 'Ajuste Manual', reasonText, getBoliviaISOString());
-          invLogId = invRes.lastInsertRowid;
+            if (diff !== 0) {
+              const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+              const absQty = Math.abs(diff);
+              const normUserId = auditUser.userId || user_id || 1;
+              const normUsername = auditUser.userName || username || 'admin';
+              const invRes = db.prepare(`
+                INSERT INTO inventory_audit_logs 
+                (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(id, name.trim(), sku.trim(), logType, absQty, safePriceCost, normUserId, normUsername, 'Ajuste Manual', reasonText, nowIso);
+              invLogId = invRes.lastInsertRowid;
+            }
+          })();
+
+          const syncMap: Record<string, any[]> = {
+            products: [id]
+          };
+          if (invLogId) syncMap.inventory_audit_logs = [invLogId];
+
+          const sysAuditLogs = [{
+            eventType: logEventType,
+            category: logCategory,
+            module: 'inventario',
+            action: actionName,
+            severity: severityLevel,
+            entityType: 'producto',
+            entityId: id,
+            entityName: name.trim(),
+            userId: auditUser.userId || user_id,
+            userName: auditUser.userName || username || 'admin',
+            userRole: auditUser.userRole,
+            quantityBefore: oldProd.stock,
+            quantityChanged: diff,
+            quantityAfter: safeStock,
+            priceBefore: oldProd.price_unit,
+            priceAfter: safePriceUnit,
+            reason: reasonText,
+            beforeData: oldProd,
+            afterData: { name: name.trim(), category: category.trim(), sku: sku.trim(), stock: safeStock, price_unit: safePriceUnit, price_bulk: safePriceBulk, price_cost: safePriceCost, stock_alarm: safeStockAlarm },
+            changedFields,
+            relatedProductId: id,
+            status: 'success'
+          }];
+
+          return {
+            response: { success: true },
+            syncMap,
+            sysAuditLogs,
+            afterCommit: () => {
+              incrementCatalogVersion();
+              incrementInventoryVersion();
+              checkAndNotifyLowStock(id);
+            }
+          };
         }
+      });
 
-        sysLogId = insertSystemAuditLog({
-          eventType: logEventType,
-          category: logCategory,
-          module: 'inventario',
-          action: actionName,
-          severity: severityLevel,
-          entityType: 'producto',
-          entityId: id,
-          entityName: name.trim(),
-          userId: auditUser.userId || user_id,
-          userName: auditUser.userName || username || 'admin',
-          userRole: auditUser.userRole,
-          quantityBefore: oldProd.stock,
-          quantityChanged: diff,
-          quantityAfter: safeStock,
-          priceBefore: oldProd.price_unit,
-          priceAfter: safePriceUnit,
-          reason: reasonText,
-          beforeData: oldProd,
-          afterData: { name: name.trim(), category: category.trim(), sku: sku.trim(), stock: safeStock, price_unit: safePriceUnit, price_bulk: safePriceBulk, price_cost: safePriceCost, stock_alarm: safeStockAlarm },
-          changedFields,
-          relatedProductId: id,
-          status: 'success'
-        });
-      })();
-
-      const syncMap: Record<string, any[]> = {
-        products: [id]
-      };
-      if (invLogId) {
-        syncMap.inventory_audit_logs = [invLogId];
-      }
-      if (sysLogId) {
-        syncMap.system_audit_logs = [sysLogId];
-      }
-
-      syncAfterWrite(syncMap);
-      incrementCatalogVersion();
-      incrementInventoryVersion();
-      checkAndNotifyLowStock(id);
       res.json({ success: true });
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(400).json({ error: e.message });
     }
   });
 
-  app.delete("/api/products/:id", enforcePermission('delete_products'), (req, res) => {
+  app.delete("/api/products/:id", enforcePermission('delete_products'), async (req, res) => {
     const { id } = req.params;
     try {
       if (checkInventoryLock(res)) return;
 
-      const oldProd = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
-      const prodName = oldProd ? oldProd.name : `Producto #${id}`;
-      const stockBefore = oldProd ? oldProd.stock : 0;
-
-      // 1. Delete from SQLite
-      db.prepare('DELETE FROM products WHERE id = ?').run(id);
-
-      // 2. Record tombstone deletion to prevent sync resurrection
-      recordDeletion("products", id);
-
-      // 3. Immediately delete from Firestore cloud
-      deleteFromFirestore("products", id).catch(() => {});
-
       const auditUser = (req as any).auditUser || {};
-      insertSystemAuditLog({
-        eventType: 'eliminacion_producto',
-        category: 'productos',
-        module: 'inventario',
-        action: 'Eliminación física de producto',
-        severity: 'critical',
-        entityType: 'producto',
-        entityId: id,
-        entityName: prodName,
-        userId: auditUser.userId,
-        userName: auditUser.userName || 'admin',
-        userRole: auditUser.userRole,
-        quantityBefore: stockBefore,
-        quantityChanged: -stockBefore,
-        quantityAfter: 0,
-        reason: req.body?.reason || 'Eliminado desde panel de administración',
-        beforeData: oldProd,
-        relatedProductId: id,
-        status: 'success'
+      await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { products: [Number(id)] },
+        executeLocal: () => {
+          const oldProd = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
+          if (!oldProd) {
+            const nf: any = new Error("Producto no encontrado.");
+            nf.statusCode = 404;
+            throw nf;
+          }
+          const prodName = oldProd.name || `Producto #${id}`;
+          const stockBefore = oldProd.stock || 0;
+
+          db.transaction(() => {
+            db.prepare('DELETE FROM products WHERE id = ?').run(id);
+            recordDeletion("products", id);
+          })();
+
+          return {
+            response: { success: true },
+            syncMap: {},
+            deleteMap: { products: [String(id)] },
+            deletedRecordsRollback: [{ table_name: 'products', record_id: String(id) }],
+            sysAuditLogs: [{
+              eventType: 'eliminacion_producto',
+              category: 'productos',
+              module: 'inventario',
+              action: 'Eliminación física de producto',
+              severity: 'critical',
+              entityType: 'producto',
+              entityId: id,
+              entityName: prodName,
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              quantityBefore: stockBefore,
+              quantityChanged: -stockBefore,
+              quantityAfter: 0,
+              reason: req.body?.reason || 'Eliminado desde panel de administración',
+              beforeData: oldProd,
+              relatedProductId: id,
+              status: 'success'
+            }],
+            afterCommit: () => {
+              incrementCatalogVersion();
+              incrementInventoryVersion();
+            }
+          };
+        }
       });
 
-      syncAfterWrite("products");
-      incrementCatalogVersion();
-      incrementInventoryVersion();
       res.json({ success: true });
     } catch (e: any) {
+      if (e.statusCode === 404 || e.statusCode === 503) {
+        return res.status(e.statusCode).json({ error: e.message, cloudDisconnected: e.statusCode === 503 });
+      }
       res.status(500).json({ error: e.message });
     }
   });
 
   // Bulk / duplicate product deletion endpoint for clean administrative operations
-  app.post("/api/products/delete-batch", enforcePermission('delete_products'), (req, res) => {
+  app.post("/api/products/delete-batch", enforcePermission('delete_products'), async (req, res) => {
     const { ids, reason } = req.body;
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ error: "Se requiere un array 'ids' con los identificadores de productos a eliminar." });
@@ -4101,50 +4186,71 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       if (checkInventoryLock(res)) return;
 
       const auditUser = (req as any).auditUser || {};
-      const deletedIds: (string | number)[] = [];
+      const numericIds = ids.map(Number).filter(n => Number.isFinite(n) && n > 0);
 
-      const tx = db.transaction(() => {
-        for (const rawId of ids) {
-          const id = String(rawId);
-          const oldProd = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
-          if (oldProd) {
-            db.prepare('DELETE FROM products WHERE id = ?').run(id);
-            recordDeletion("products", id);
-            deletedIds.push(id);
+      const { response: batchResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { products: numericIds },
+        executeLocal: () => {
+          const deletedIds: (string | number)[] = [];
+          const sysAuditLogs: any[] = [];
+          const deletedRecordsRollback: Array<{ table_name: string; record_id: string }> = [];
 
-            insertSystemAuditLog({
-              eventType: 'eliminacion_producto',
-              category: 'productos',
-              module: 'inventario',
-              action: 'Eliminación masiva / limpieza de duplicados',
-              severity: 'critical',
-              entityType: 'producto',
-              entityId: id,
-              entityName: oldProd.name,
-              userId: auditUser.userId,
-              userName: auditUser.userName || 'admin',
-              userRole: auditUser.userRole,
-              quantityBefore: oldProd.stock || 0,
-              quantityChanged: -(oldProd.stock || 0),
-              quantityAfter: 0,
-              reason: reason || 'Eliminación manual de productos duplicados',
-              beforeData: oldProd,
-              relatedProductId: id,
-              status: 'success'
-            });
-          }
+          db.transaction(() => {
+            for (const rawId of ids) {
+              const id = String(rawId);
+              const oldProd = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
+              if (oldProd) {
+                db.prepare('DELETE FROM products WHERE id = ?').run(id);
+                recordDeletion("products", id);
+                deletedIds.push(id);
+                deletedRecordsRollback.push({ table_name: 'products', record_id: id });
+
+                sysAuditLogs.push({
+                  eventType: 'eliminacion_producto',
+                  category: 'productos',
+                  module: 'inventario',
+                  action: 'Eliminación masiva / limpieza de duplicados',
+                  severity: 'critical',
+                  entityType: 'producto',
+                  entityId: id,
+                  entityName: oldProd.name,
+                  userId: auditUser.userId,
+                  userName: auditUser.userName || 'admin',
+                  userRole: auditUser.userRole,
+                  quantityBefore: oldProd.stock || 0,
+                  quantityChanged: -(oldProd.stock || 0),
+                  quantityAfter: 0,
+                  reason: reason || 'Eliminación manual de productos duplicados',
+                  beforeData: oldProd,
+                  relatedProductId: id,
+                  status: 'success'
+                });
+              }
+            }
+          })();
+
+          return {
+            response: { success: true, count: deletedIds.length, deletedIds },
+            syncMap: {},
+            deleteMap: deletedIds.length > 0 ? { products: deletedIds } : undefined,
+            deletedRecordsRollback,
+            sysAuditLogs,
+            afterCommit: () => {
+              if (deletedIds.length > 0) {
+                incrementCatalogVersion();
+                incrementInventoryVersion();
+              }
+            }
+          };
         }
       });
 
-      tx();
-
-      if (deletedIds.length > 0) {
-        deleteFromFirestore("products", deletedIds).catch(() => {});
-        syncAfterWrite("products");
-      }
-
-      res.json({ success: true, count: deletedIds.length, deletedIds });
+      res.json(batchResp);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
@@ -4350,160 +4456,173 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const normRole = auditUser.userRole || verifiedUser?.role || 'admin';
       const auditReason = (reason && String(reason).trim()) ? String(reason).trim() : 'Ajuste masivo de catálogo / inventario';
 
-      await syncSpecificProductsFromCloud(product_ids.map((id: any) => Number(id)));
+      const numericProdIds = product_ids.map((id: any) => Number(id)).filter((n: number) => Number.isFinite(n) && n > 0);
+      await syncSpecificProductsFromCloud(numericProdIds);
 
-      const updatedProductIds: number[] = [];
-      const invLogIds: any[] = [];
-      const sysLogIds: any[] = [];
+      const { response: adjResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { products: numericProdIds },
+        executeLocal: () => {
+          const updatedProductIds: number[] = [];
+          const invLogIds: any[] = [];
+          const sysAuditLogs: any[] = [];
 
-      db.transaction(() => {
-        const selectStmt = db.prepare("SELECT * FROM products WHERE id = ?");
-        const updateStmt = db.prepare(`
-          UPDATE products
-          SET category = ?, stock = ?, price_unit = ?, price_bulk = ?, price_cost = ?, stock_alarm = ?, updated_at = ?
-          WHERE id = ?
-        `);
-        const insertInvLog = db.prepare(`
-          INSERT INTO inventory_audit_logs
-          (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+          db.transaction(() => {
+            const selectStmt = db.prepare("SELECT * FROM products WHERE id = ?");
+            const updateStmt = db.prepare(`
+              UPDATE products
+              SET category = ?, stock = ?, price_unit = ?, price_bulk = ?, price_cost = ?, stock_alarm = ?, updated_at = ?
+              WHERE id = ?
+            `);
+            const insertInvLog = db.prepare(`
+              INSERT INTO inventory_audit_logs
+              (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
 
-        for (const rawId of product_ids) {
-          const pid = Number(rawId);
-          const oldProd = selectStmt.get(pid) as any;
-          if (!oldProd) continue;
+            for (const rawId of product_ids) {
+              const pid = Number(rawId);
+              const oldProd = selectStmt.get(pid) as any;
+              if (!oldProd) continue;
 
-          const newCategory = (adjustments.category !== undefined && String(adjustments.category).trim() !== '')
-            ? String(adjustments.category).trim()
-            : oldProd.category;
+              const newCategory = (adjustments.category !== undefined && String(adjustments.category).trim() !== '')
+                ? String(adjustments.category).trim()
+                : oldProd.category;
 
-          const newStockAlarm = (adjustments.stock_alarm !== undefined && adjustments.stock_alarm !== null && adjustments.stock_alarm !== '')
-            ? Math.max(0, Math.round(Number(adjustments.stock_alarm)))
-            : Number(oldProd.stock_alarm || 0);
+              const newStockAlarm = (adjustments.stock_alarm !== undefined && adjustments.stock_alarm !== null && adjustments.stock_alarm !== '')
+                ? Math.max(0, Math.round(Number(adjustments.stock_alarm)))
+                : Number(oldProd.stock_alarm || 0);
 
-          const newPriceUnit = adjustments.price_unit
-            ? computeAdjustedPriceUsd(Number(oldProd.price_unit || 0), adjustments.price_unit)
-            : Number(oldProd.price_unit || 0);
+              const newPriceUnit = adjustments.price_unit
+                ? computeAdjustedPriceUsd(Number(oldProd.price_unit || 0), adjustments.price_unit)
+                : Number(oldProd.price_unit || 0);
 
-          const newPriceBulk = adjustments.price_bulk
-            ? computeAdjustedPriceUsd(Number(oldProd.price_bulk || 0), adjustments.price_bulk)
-            : Number(oldProd.price_bulk || 0);
+              const newPriceBulk = adjustments.price_bulk
+                ? computeAdjustedPriceUsd(Number(oldProd.price_bulk || 0), adjustments.price_bulk)
+                : Number(oldProd.price_bulk || 0);
 
-          const newPriceCost = adjustments.price_cost
-            ? computeAdjustedPriceUsd(Number(oldProd.price_cost || 0), adjustments.price_cost)
-            : Number(oldProd.price_cost || 0);
+              const newPriceCost = adjustments.price_cost
+                ? computeAdjustedPriceUsd(Number(oldProd.price_cost || 0), adjustments.price_cost)
+                : Number(oldProd.price_cost || 0);
 
-          let newStock = Number(oldProd.stock || 0);
-          if (adjustments.stock && adjustments.stock.value !== undefined && adjustments.stock.value !== null) {
-            const sVal = Math.round(Number(adjustments.stock.value));
-            if (adjustments.stock.mode === 'exact') {
-              newStock = Math.max(0, sVal);
-            } else {
-              newStock = Math.max(0, newStock + sVal);
+              let newStock = Number(oldProd.stock || 0);
+              if (adjustments.stock && adjustments.stock.value !== undefined && adjustments.stock.value !== null) {
+                const sVal = Math.round(Number(adjustments.stock.value));
+                if (adjustments.stock.mode === 'exact') {
+                  newStock = Math.max(0, sVal);
+                } else {
+                  newStock = Math.max(0, newStock + sVal);
+                }
+              }
+
+              const changedFields: any = {};
+              if (oldProd.category !== newCategory) changedFields.category = { before: oldProd.category, after: newCategory };
+              if (oldProd.stock_alarm !== newStockAlarm) changedFields.stock_alarm = { before: oldProd.stock_alarm, after: newStockAlarm };
+              if (Math.abs(Number(oldProd.price_unit || 0) - newPriceUnit) > 0.0001) changedFields.price_unit = { before: oldProd.price_unit, after: newPriceUnit };
+              if (Math.abs(Number(oldProd.price_bulk || 0) - newPriceBulk) > 0.0001) changedFields.price_bulk = { before: oldProd.price_bulk, after: newPriceBulk };
+              if (Math.abs(Number(oldProd.price_cost || 0) - newPriceCost) > 0.0001) changedFields.price_cost = { before: oldProd.price_cost, after: newPriceCost };
+              if (Number(oldProd.stock || 0) !== newStock) changedFields.stock = { before: oldProd.stock, after: newStock };
+
+              if (Object.keys(changedFields).length === 0) continue;
+
+              updateStmt.run(newCategory, newStock, newPriceUnit, newPriceBulk, newPriceCost, newStockAlarm, nowIso, pid);
+              updatedProductIds.push(pid);
+
+              const stockDiff = newStock - Number(oldProd.stock || 0);
+              if (stockDiff !== 0) {
+                const logType = stockDiff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+                const invRes = insertInvLog.run(
+                  pid,
+                  oldProd.name,
+                  oldProd.sku,
+                  logType,
+                  Math.abs(stockDiff),
+                  newPriceCost,
+                  normUserId,
+                  normUsername,
+                  'Ajuste Masivo',
+                  auditReason,
+                  nowIso
+                );
+                invLogIds.push(invRes.lastInsertRowid);
+              }
+
+              let eventType = 'modificacion_producto';
+              let logCategory = 'productos';
+              let severity = 'info';
+              if (changedFields.stock) {
+                eventType = stockDiff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+                logCategory = 'inventario';
+              } else if (changedFields.price_cost) {
+                eventType = 'cambio_costo';
+                logCategory = 'precios';
+                severity = 'critical';
+              } else if (changedFields.price_unit || changedFields.price_bulk) {
+                eventType = 'cambio_precio';
+                logCategory = 'precios';
+              }
+
+              sysAuditLogs.push({
+                eventType,
+                category: logCategory,
+                module: 'inventario',
+                action: `Ajuste Masivo (${updatedProductIds.length} prod.)`,
+                severity,
+                entityType: 'producto',
+                entityId: pid,
+                entityName: oldProd.name,
+                userId: normUserId,
+                userName: normUsername,
+                userRole: normRole,
+                quantityBefore: oldProd.stock,
+                quantityChanged: stockDiff,
+                quantityAfter: newStock,
+                priceBefore: oldProd.price_unit,
+                priceAfter: newPriceUnit,
+                reason: auditReason,
+                beforeData: oldProd,
+                afterData: {
+                  ...oldProd,
+                  category: newCategory,
+                  stock: newStock,
+                  price_unit: newPriceUnit,
+                  price_bulk: newPriceBulk,
+                  price_cost: newPriceCost,
+                  stock_alarm: newStockAlarm
+                },
+                changedFields,
+                relatedProductId: pid,
+                status: 'success'
+              });
             }
-          }
+          })();
 
-          const changedFields: any = {};
-          if (oldProd.category !== newCategory) changedFields.category = { before: oldProd.category, after: newCategory };
-          if (oldProd.stock_alarm !== newStockAlarm) changedFields.stock_alarm = { before: oldProd.stock_alarm, after: newStockAlarm };
-          if (Math.abs(Number(oldProd.price_unit || 0) - newPriceUnit) > 0.0001) changedFields.price_unit = { before: oldProd.price_unit, after: newPriceUnit };
-          if (Math.abs(Number(oldProd.price_bulk || 0) - newPriceBulk) > 0.0001) changedFields.price_bulk = { before: oldProd.price_bulk, after: newPriceBulk };
-          if (Math.abs(Number(oldProd.price_cost || 0) - newPriceCost) > 0.0001) changedFields.price_cost = { before: oldProd.price_cost, after: newPriceCost };
-          if (Number(oldProd.stock || 0) !== newStock) changedFields.stock = { before: oldProd.stock, after: newStock };
+          const syncMap: Record<string, any[]> = updatedProductIds.length > 0 ? { products: updatedProductIds } : {};
+          if (invLogIds.length > 0) syncMap.inventory_audit_logs = invLogIds;
 
-          if (Object.keys(changedFields).length === 0) continue;
-
-          updateStmt.run(newCategory, newStock, newPriceUnit, newPriceBulk, newPriceCost, newStockAlarm, nowIso, pid);
-          updatedProductIds.push(pid);
-
-          const stockDiff = newStock - Number(oldProd.stock || 0);
-          if (stockDiff !== 0) {
-            const logType = stockDiff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-            const invRes = insertInvLog.run(
-              pid,
-              oldProd.name,
-              oldProd.sku,
-              logType,
-              Math.abs(stockDiff),
-              newPriceCost,
-              normUserId,
-              normUsername,
-              'Ajuste Masivo',
-              auditReason,
-              nowIso
-            );
-            invLogIds.push(invRes.lastInsertRowid);
-          }
-
-          let eventType = 'modificacion_producto';
-          let logCategory = 'productos';
-          let severity = 'info';
-          if (changedFields.stock) {
-            eventType = stockDiff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-            logCategory = 'inventario';
-          } else if (changedFields.price_cost) {
-            eventType = 'cambio_costo';
-            logCategory = 'precios';
-            severity = 'critical';
-          } else if (changedFields.price_unit || changedFields.price_bulk) {
-            eventType = 'cambio_precio';
-            logCategory = 'precios';
-          }
-
-          const sysId = insertSystemAuditLog({
-            eventType,
-            category: logCategory,
-            module: 'inventario',
-            action: `Ajuste Masivo (${updatedProductIds.length} prod.)`,
-            severity,
-            entityType: 'producto',
-            entityId: pid,
-            entityName: oldProd.name,
-            userId: normUserId,
-            userName: normUsername,
-            userRole: normRole,
-            quantityBefore: oldProd.stock,
-            quantityChanged: stockDiff,
-            quantityAfter: newStock,
-            priceBefore: oldProd.price_unit,
-            priceAfter: newPriceUnit,
-            reason: auditReason,
-            beforeData: oldProd,
-            afterData: {
-              ...oldProd,
-              category: newCategory,
-              stock: newStock,
-              price_unit: newPriceUnit,
-              price_bulk: newPriceBulk,
-              price_cost: newPriceCost,
-              stock_alarm: newStockAlarm
+          return {
+            response: {
+              success: true,
+              updatedCount: updatedProductIds.length,
+              updatedProductIds
             },
-            changedFields,
-            relatedProductId: pid,
-            status: 'success'
-          });
-          if (sysId) sysLogIds.push(sysId);
+            syncMap,
+            sysAuditLogs,
+            afterCommit: () => {
+              if (updatedProductIds.length > 0) {
+                incrementCatalogVersion();
+                incrementInventoryVersion();
+              }
+            }
+          };
         }
-      })();
-
-      if (updatedProductIds.length > 0) {
-        const syncMap: Record<string, any[]> = {
-          products: updatedProductIds
-        };
-        if (invLogIds.length > 0) syncMap.inventory_audit_logs = invLogIds;
-        if (sysLogIds.length > 0) syncMap.system_audit_logs = sysLogIds;
-        syncAfterWrite(syncMap);
-        incrementCatalogVersion();
-        incrementInventoryVersion();
-      }
-
-      res.json({
-        success: true,
-        updatedCount: updatedProductIds.length,
-        updatedProductIds
       });
+
+      res.json(adjResp);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
@@ -5461,30 +5580,62 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/departments", enforcePermission('edit_products'), (req, res) => {
+  app.post("/api/departments", enforcePermission('edit_products'), async (req, res) => {
     const { name } = req.body;
     if (!name || !name.trim()) {
       return res.status(400).json({ error: "El nombre del departamento es requerido." });
     }
+    const cleanName = name.trim();
+    const existingDept = db.prepare('SELECT id FROM departments WHERE LOWER(trim(name)) = LOWER(?)').get(cleanName) as any;
+    if (existingDept) {
+      return res.status(400).json({ error: "El departamento ya existe o tiene un nombre inválido." });
+    }
     try {
-      const result = db.prepare('INSERT INTO departments (name) VALUES (?)').run(name.trim());
-      syncAfterWrite("departments");
-      res.json({ success: true, id: result.lastInsertRowid });
+      const { response: deptResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        executeLocal: () => {
+          ensureSafeAutoincrementSequence(db, ['departments']);
+          const result = db.prepare('INSERT INTO departments (name) VALUES (?)').run(cleanName);
+          const deptId = Number(result.lastInsertRowid);
+          return {
+            response: { success: true, id: deptId },
+            syncMap: { departments: [deptId] }
+          };
+        }
+      });
+      res.json(deptResp);
     } catch (e: any) {
-      res.status(400).json({ error: "El departamento ya existe o tiene un nombre inválido." });
+      const status = Number(e?.statusCode) || 400;
+      res.status(status).json({ error: status === 503 ? e.message : "El departamento ya existe o tiene un nombre inválido." });
     }
   });
 
-  app.delete("/api/departments/:id", enforcePermission('edit_products'), (req, res) => {
+  app.delete("/api/departments/:id", enforcePermission('edit_products'), async (req, res) => {
     const { id } = req.params;
     try {
-      db.prepare('DELETE FROM departments WHERE id = ?').run(id);
-      recordDeletion("departments", id);
-      deleteFromFirestore("departments", id).catch(() => {});
-      syncAfterWrite("departments");
-      res.json({ success: true });
+      const existingDept = db.prepare('SELECT id FROM departments WHERE id = ?').get(id) as any;
+      if (!existingDept) {
+        return res.status(404).json({ error: "El departamento no existe." });
+      }
+      const deptId = Number(existingDept.id);
+      const { response: delResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { departments: [deptId] },
+        executeLocal: () => {
+          db.prepare('DELETE FROM departments WHERE id = ?').run(deptId);
+          recordDeletion("departments", deptId);
+          return {
+            response: { success: true },
+            syncMap: {},
+            deleteMap: { departments: [deptId] },
+            deletedRecordsRollback: [{ table_name: 'departments', record_id: String(deptId) }]
+          };
+        }
+      });
+      res.json(delResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -5556,108 +5707,106 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
       
-      // Begin transaction to insert arrival record and update product stock & price_cost
-      const txArrival = db.transaction(() => {
-        if (clientOpId) {
-          const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(clientOpId) as any;
-          if (existingOp && existingOp.response_body) {
-            if (existingOp.payload_hash && existingOp.payload_hash !== arrivalPayloadHash) {
-              const conflictErr = new Error("CONFLICT_409");
-              (conflictErr as any).statusCode = 409;
-              throw conflictErr;
+      const auditUser = (req as any).auditUser || {};
+      const { response: arrivalResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOpId ? String(clientOpId) : null,
+        watchSnapshots: { products: [Number(product_id)] },
+        executeLocal: () => {
+          return db.transaction(() => {
+            if (clientOpId) {
+              const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(clientOpId) as any;
+              if (existingOp && existingOp.response_body) {
+                if (existingOp.payload_hash && existingOp.payload_hash !== arrivalPayloadHash) {
+                  const conflictErr = new Error("CONFLICT_409");
+                  (conflictErr as any).statusCode = 409;
+                  throw conflictErr;
+                }
+                return {
+                  isDuplicate: true,
+                  response: { ...JSON.parse(existingOp.response_body), isDuplicate: true },
+                  syncMap: {}
+                };
+              }
             }
-            return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
-          }
+
+            const result = db.prepare('INSERT INTO stock_arrivals (product_id, quantity, arrival_price) VALUES (?, ?, ?)')
+              .run(product_id, quantity, finalPrice);
+
+            const nowIso = getBoliviaISOString();
+            db.prepare('UPDATE products SET stock = stock + ?, price_cost = ?, updated_at = ? WHERE id = ?')
+              .run(quantity, finalPrice, nowIso, product_id);
+
+            const prodData = db.prepare('SELECT name, sku, stock FROM products WHERE id = ?').get(product_id) as any;
+            const pName = prodData?.name || 'Producto Desconocido';
+            const pSku = prodData?.sku || '';
+            const currentStock = prodData?.stock || 0;
+
+            const normUserId = auditUser.userId || 1;
+            const normUsername = auditUser.userName || 'admin';
+
+            const invRes = db.prepare(`
+              INSERT INTO inventory_audit_logs 
+              (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+              VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, ?, ?, ?)
+            `).run(product_id, pName, pSku, quantity, finalPrice, normUserId, normUsername, `Ingreso #${result.lastInsertRowid}`, 'Ingreso de existencias por compra manual', nowIso);
+
+            const responsePayload = { success: true, arrivalId: result.lastInsertRowid };
+            if (clientOpId) {
+              db.prepare(`
+                INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'stock_arrival', ?, ?, 'completed', ?)
+              `).run(clientOpId, arrivalPayloadHash, JSON.stringify(responsePayload), nowIso);
+            }
+
+            const syncMap: Record<string, any[]> = {
+              stock_arrivals: [result.lastInsertRowid],
+              products: [product_id]
+            };
+            if (invRes.lastInsertRowid) syncMap.inventory_audit_logs = [invRes.lastInsertRowid];
+
+            const sysAuditLogs = [{
+              eventType: 'ingreso_compra',
+              category: 'inventario',
+              module: 'inventario',
+              action: 'Ingreso de mercadería',
+              severity: 'info',
+              entityType: 'producto',
+              entityId: product_id,
+              entityName: pName,
+              userId: normUserId,
+              userName: normUsername,
+              userRole: auditUser.userRole || 'admin',
+              quantityBefore: currentStock - quantity,
+              quantityChanged: quantity,
+              quantityAfter: currentStock,
+              priceAfter: finalPrice,
+              reason: req.body.reason || req.body.notes || 'Ingreso manual de stock',
+              relatedTicket: `Ingreso #${result.lastInsertRowid}`,
+              relatedProductId: product_id,
+              status: 'success'
+            }];
+
+            return {
+              isDuplicate: false,
+              response: responsePayload,
+              syncMap,
+              sysAuditLogs,
+              afterCommit: () => {
+                incrementInventoryVersion();
+              }
+            };
+          })();
         }
+      });
 
-        const result = db.prepare('INSERT INTO stock_arrivals (product_id, quantity, arrival_price) VALUES (?, ?, ?)')
-          .run(product_id, quantity, finalPrice);
-        
-        const nowIso = getBoliviaISOString();
-        db.prepare('UPDATE products SET stock = stock + ?, price_cost = ?, updated_at = ? WHERE id = ?')
-          .run(quantity, finalPrice, nowIso, product_id);
-        
-        // Log to inventory_audit_logs
-        const prodData = db.prepare('SELECT name, sku FROM products WHERE id = ?').get(product_id) as any;
-        const pName = prodData?.name || 'Producto Desconocido';
-        const pSku = prodData?.sku || '';
-
-        const auditUser = (req as any).auditUser || {};
-        const normUserId = auditUser.userId || 1;
-        const normUsername = auditUser.userName || 'admin';
-
-        const invRes = db.prepare(`
-          INSERT INTO inventory_audit_logs 
-          (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-          VALUES (?, ?, ?, 'ingreso_compra', ?, ?, ?, ?, ?, ?, ?)
-        `).run(product_id, pName, pSku, quantity, finalPrice, normUserId, normUsername, `Ingreso #${result.lastInsertRowid}`, 'Ingreso de existencias por compra manual', nowIso);
-
-        const responsePayload = { success: true, arrivalId: result.lastInsertRowid };
-        if (clientOpId) {
-          db.prepare(`
-            INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'stock_arrival', ?, ?, 'completed', ?)
-          `).run(clientOpId, arrivalPayloadHash, JSON.stringify(responsePayload), nowIso);
-        }
-        
-        return { arrivalId: result.lastInsertRowid, invLogId: invRes.lastInsertRowid, isDuplicate: false };
-      })();
-
-      if ((txArrival as any).isDuplicate) {
-        return res.status(200).json(txArrival);
-      }
-      const { arrivalId, invLogId } = txArrival as any;
-
-      // Audit stock arrival
-      let sysLogId: any = null;
-      try {
-        const auditUser = (req as any).auditUser || {};
-        const prodDataAfter = db.prepare('SELECT name, stock FROM products WHERE id = ?').get(product_id) as any;
-        const pNameAfter = prodDataAfter?.name || 'Producto Desconocido';
-        const currentStock = prodDataAfter?.stock || 0;
-
-        sysLogId = insertSystemAuditLog({
-          eventType: 'ingreso_compra',
-          category: 'inventario',
-          module: 'inventario',
-          action: 'Ingreso de mercadería',
-          severity: 'info',
-          entityType: 'producto',
-          entityId: product_id,
-          entityName: pNameAfter,
-          userId: auditUser.userId || 1,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole || 'admin',
-          quantityBefore: currentStock - quantity,
-          quantityChanged: quantity,
-          quantityAfter: currentStock,
-          priceAfter: finalPrice,
-          reason: req.body.reason || req.body.notes || 'Ingreso manual de stock',
-          relatedTicket: `Ingreso #${arrivalId}`,
-          relatedProductId: product_id,
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log stock arrival audit:", auditErr.message);
-      }
-
-      const syncMap: Record<string, any[]> = {
-        stock_arrivals: [arrivalId],
-        products: [product_id]
-      };
-      if (invLogId) {
-        syncMap.inventory_audit_logs = [invLogId];
-      }
-      if (sysLogId) {
-        syncMap.system_audit_logs = [sysLogId];
-      }
-
-      syncAfterWrite(syncMap);
-      incrementInventoryVersion();
-      res.json({ success: true, arrivalId });
+      res.json(arrivalResp);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación ya fue utilizada con parámetros diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       res.status(500).json({ error: e.message });
     }
@@ -5685,26 +5834,54 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/clients", (req, res) => {
+  app.post("/api/clients", async (req, res) => {
     const { name, phone } = req.body;
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: "El nombre del cliente es obligatorio." });
+    }
+    const cleanName = String(name).trim();
+    const cleanPhone = phone !== undefined && phone !== null ? String(phone).trim() : null;
     try {
-      const existing = db.prepare('SELECT id, name, phone, points FROM clients WHERE LOWER(trim(name)) = LOWER(trim(?))').get(name) as any;
+      const existing = db.prepare('SELECT id, name, phone, points FROM clients WHERE LOWER(trim(name)) = LOWER(trim(?))').get(cleanName) as any;
       if (existing) {
-        if (phone && phone !== existing.phone) {
-          db.prepare('UPDATE clients SET phone = ? WHERE id = ?').run(phone, existing.id);
-          syncAfterWrite("clients", existing.id);
+        if (cleanPhone && cleanPhone !== existing.phone) {
+          const clientId = Number(existing.id);
+          const { response: updResp } = await runAtomicCloudOperation({
+            userContext: extractUserContext(req),
+            watchSnapshots: { clients: [clientId] },
+            executeLocal: () => {
+              db.prepare('UPDATE clients SET phone = ? WHERE id = ?').run(cleanPhone, clientId);
+              return {
+                response: { success: true, id: clientId, points: existing.points || 0 },
+                syncMap: { clients: [clientId] }
+              };
+            }
+          });
+          return res.json(updResp);
         }
         return res.json({ success: true, id: existing.id, points: existing.points || 0 });
       }
-      const result = db.prepare('INSERT INTO clients (name, phone, points) VALUES (?, ?, 0)').run(name, phone);
-      syncAfterWrite("clients", result.lastInsertRowid);
-      res.json({ success: true, id: result.lastInsertRowid, points: 0 });
+
+      const { response: createResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        executeLocal: () => {
+          ensureSafeAutoincrementSequence(db, ['clients']);
+          const result = db.prepare('INSERT INTO clients (name, phone, points) VALUES (?, ?, 0)').run(cleanName, cleanPhone);
+          const clientId = Number(result.lastInsertRowid);
+          return {
+            response: { success: true, id: clientId, points: 0 },
+            syncMap: { clients: [clientId] }
+          };
+        }
+      });
+      res.json(createResp);
     } catch (e: any) {
-      res.status(400).json({ error: e.message });
+      const status = Number(e?.statusCode) || 400;
+      res.status(status).json({ error: e.message });
     }
   });
 
-  app.post("/api/clients/:id/points", (req, res) => {
+  app.post("/api/clients/:id/points", async (req, res) => {
     const { id } = req.params;
     const { points } = req.body;
     try {
@@ -5722,11 +5899,31 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(403).json({ error: "No tienes autorización para modificar puntos de clientes." });
       }
 
-      db.prepare('UPDATE clients SET points = ? WHERE id = ?').run(Number(points || 0), id);
-      syncAfterWrite("clients", id);
-      res.json({ success: true });
+      const existing = db.prepare('SELECT id, name, points FROM clients WHERE id = ?').get(id) as any;
+      if (!existing) {
+        return res.status(404).json({ error: "Cliente no encontrado." });
+      }
+      const clientId = Number(existing.id);
+      const safePoints = Math.max(0, Number(points || 0));
+      if (!Number.isFinite(safePoints)) {
+        return res.status(400).json({ error: "Cantidad de puntos inválida." });
+      }
+
+      const { response: ptsResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { clients: [clientId] },
+        executeLocal: () => {
+          db.prepare('UPDATE clients SET points = ? WHERE id = ?').run(safePoints, clientId);
+          return {
+            response: { success: true },
+            syncMap: { clients: [clientId] }
+          };
+        }
+      });
+      res.json(ptsResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -6021,15 +6218,12 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           BEFORE DELETE ON system_audit_logs BEGIN SELECT RAISE(FAIL, 'system_audit_logs immutable'); END;
           CREATE TRIGGER IF NOT EXISTS prevent_firestore_ledger_update
           BEFORE UPDATE ON firestore_transaction_ledger
-          WHEN NOT (
-            OLD.status IN ('PENDING_CLOUD_CONFIRMATION', 'PENDING')
-            AND NEW.status = 'CONFIRMED_IN_CLOUD'
-            AND OLD.tx_hash = NEW.tx_hash
-            AND OLD.collection_name = NEW.collection_name
-            AND OLD.doc_id = NEW.doc_id
-            AND OLD.operation_type = NEW.operation_type
-            AND OLD.payload_json = NEW.payload_json
-          )
+          WHEN OLD.tx_hash != NEW.tx_hash
+            OR OLD.table_name != NEW.table_name
+            OR OLD.record_id != NEW.record_id
+            OR OLD.operation != NEW.operation
+            OR COALESCE(OLD.payload_checksum, '') != COALESCE(NEW.payload_checksum, '')
+            OR OLD.status NOT IN ('PENDING_CLOUD_CONFIRMATION', 'PENDING')
           BEGIN SELECT RAISE(FAIL, 'ledger immutable'); END;
           CREATE TRIGGER IF NOT EXISTS prevent_firestore_ledger_delete
           BEFORE DELETE ON firestore_transaction_ledger BEGIN SELECT RAISE(FAIL, 'ledger immutable'); END;
@@ -6491,7 +6685,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           CREATE TRIGGER IF NOT EXISTS prevent_system_audit_logs_delete
           BEFORE DELETE ON system_audit_logs BEGIN SELECT RAISE(FAIL, 'system_audit_logs immutable'); END;
           CREATE TRIGGER IF NOT EXISTS prevent_firestore_ledger_update
-          BEFORE UPDATE ON firestore_transaction_ledger BEGIN SELECT RAISE(FAIL, 'ledger immutable'); END;
+          BEFORE UPDATE ON firestore_transaction_ledger
+          WHEN OLD.tx_hash != NEW.tx_hash
+            OR OLD.table_name != NEW.table_name
+            OR OLD.record_id != NEW.record_id
+            OR OLD.operation != NEW.operation
+            OR COALESCE(OLD.payload_checksum, '') != COALESCE(NEW.payload_checksum, '')
+            OR OLD.status NOT IN ('PENDING_CLOUD_CONFIRMATION', 'PENDING')
+          BEGIN SELECT RAISE(FAIL, 'ledger immutable'); END;
           CREATE TRIGGER IF NOT EXISTS prevent_firestore_ledger_delete
           BEFORE DELETE ON firestore_transaction_ledger BEGIN SELECT RAISE(FAIL, 'ledger immutable'); END;
         `);
@@ -7550,431 +7751,407 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         await syncSpecificProductsFromCloud(refundProdIds);
       }
 
-      const stockRestore = db.prepare('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?');
-      const auditPayloads: any[] = [];
+      const preOrigSale = db.prepare('SELECT client_id FROM sales WHERE id = ?').get(sale_id) as any;
 
-      const refundTrx = db.transaction(() => {
-        // F03 & T05: Check processed_operations inside transaction with payload_hash verification
-        if (effectiveClientOpId) {
-          const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
-          if (existingOp && existingOp.response_body) {
-            if (existingOp.payload_hash && existingOp.payload_hash !== refundPayloadHash) {
-              const conflictErr = new Error("CONFLICT_409");
-              (conflictErr as any).statusCode = 409;
-              throw conflictErr;
+      const auditUser = (req as any).auditUser || {};
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: effectiveClientOpId,
+        watchSnapshots: {
+          products: refundProdIds,
+          clients: preOrigSale?.client_id ? [Number(preOrigSale.client_id)] : [],
+          accountsReceivableBySaleId: [Number(sale_id)],
+          cashAccounts: 'all',
+          inventoryCountItemsActive: true,
+        },
+        executeLocal: () => {
+          const stockRestore = db.prepare('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?');
+          const auditPayloads: any[] = [];
+
+          const refundTrx = db.transaction(() => {
+            if (effectiveClientOpId) {
+              const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
+              if (existingOp && existingOp.response_body) {
+                if (existingOp.payload_hash && existingOp.payload_hash !== refundPayloadHash) {
+                  const conflictErr = new Error("CONFLICT_409");
+                  (conflictErr as any).statusCode = 409;
+                  throw conflictErr;
+                }
+                return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
+              }
             }
-            return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
-          }
-        }
-        ensureSafeAutoincrementSequence(db, ['sale_returns', 'cash_movements']);
+            ensureSafeAutoincrementSequence(db, ['sale_returns', 'cash_movements']);
 
-        const nowIso = getBoliviaISOString();
-        // Find original sale to know the seller, client, total, currency, rate and discount (F01, F02)
-        const originalSale = db.prepare('SELECT user_id, client_id, total, payment_method, currency, exchange_rate, discount FROM sales WHERE id = ?').get(sale_id) as any;
-        if (!originalSale) {
-          const notFoundErr = new Error(`El ticket #${sale_id} no fue encontrado.`);
-          (notFoundErr as any).statusCode = 404;
-          throw notFoundErr;
-        }
-
-        const auditUser = (req as any).auditUser || {};
-        const normUserId = auditUser.userId || user_id || 1;
-        const normUsername = auditUser.userName || username || 'admin';
-
-        const sId = originalSale.user_id || 1;
-        const sNameRow = db.prepare('SELECT username FROM users WHERE id = ?').get(sId) as any;
-        const sName = sNameRow?.username || 'Cajero';
-
-        // F02: Prorate general discount proportionally across items
-        const allSaleItems = db.prepare('SELECT id, quantity, price FROM sale_items WHERE sale_id = ?').all(sale_id) as any[];
-        const grossSaleTotal = allSaleItems.reduce((acc, si) => acc + (Number(si.quantity) * Number(si.price)), 0);
-        const saleDiscount = Number(originalSale.discount) || 0;
-        const discountRatio = grossSaleTotal > 0 ? (saleDiscount / grossSaleTotal) : 0;
-
-        // T19: Calculate maximum possible refund remaining on this sale
-        const priorRefundsRow = db.prepare('SELECT COALESCE(SUM(refund_amount), 0) as total_refunded FROM sale_returns WHERE sale_id = ?').get(sale_id) as any;
-        const alreadyRefundedTotal = priorRefundsRow ? Number(priorRefundsRow.total_refunded) : 0;
-        const maxPossibleRefund = Math.max(0, Number(originalSale.total) - alreadyRefundedTotal);
-        let remainingRefundBudget = maxPossibleRefund;
-
-        let totalRefundAmount = 0;
-        const reconciledItems: any[] = [];
-        const refundedProductIds: any[] = [];
-        const refundedSaleItemIds: any[] = [];
-        const invLogIds: any[] = [];
-        const returnRecords: any[] = [];
-
-        for (const item of item_refunds) {
-          // Find matching sale_item row by sale_item_id or product_id
-          let saleItem: any = null;
-          if (item.sale_item_id) {
-            saleItem = db.prepare('SELECT id, product_id, quantity, price, product_name_snapshot, product_sku_snapshot FROM sale_items WHERE id = ? AND sale_id = ?').get(item.sale_item_id, sale_id);
-          }
-          if (!saleItem && item.product_id) {
-            saleItem = db.prepare('SELECT id, product_id, quantity, price, product_name_snapshot, product_sku_snapshot FROM sale_items WHERE sale_id = ? AND product_id = ?').get(sale_id, item.product_id);
-          }
-
-          if (!saleItem) {
-            const badItemErr = new Error(`El artículo solicitado (ID ${item.sale_item_id || item.product_id}) no pertenece a la venta #${sale_id}.`);
-            (badItemErr as any).statusCode = 400;
-            throw badItemErr;
-          }
-
-          // FASE 4: Consultar cuántas unidades ya se devolvieron previamente sin alterar el comprobante original
-          const alreadyReturnedRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as returned_qty FROM sale_returns WHERE sale_item_id = ?').get(saleItem.id) as any;
-          const alreadyReturned = alreadyReturnedRow ? Number(alreadyReturnedRow.returned_qty) : 0;
-          const remainingToRefund = Math.max(0, Number(saleItem.quantity) - alreadyReturned);
-          const requestedQty = Number(item.quantity || 0);
-          const itemLabel = saleItem.product_name_snapshot || `Producto #${saleItem.product_id}`;
-
-          if (remainingToRefund <= 0) {
-            const exhaustedErr = new Error(`Devolución rechazada: El artículo "${itemLabel}" ya fue devuelto en su totalidad (${saleItem.quantity}/${saleItem.quantity} unidades).`);
-            (exhaustedErr as any).statusCode = 400;
-            throw exhaustedErr;
-          }
-          if (requestedQty <= 0 || requestedQty > remainingToRefund) {
-            const overRefundErr = new Error(`Devolución rechazada: Solicitas devolver ${requestedQty} unidad(es) de "${itemLabel}", pero solo quedan ${remainingToRefund} unidad(es) disponibles para devolución.`);
-            (overRefundErr as any).statusCode = 400;
-            throw overRefundErr;
-          }
-
-          const cappedQty = requestedQty;
-
-          // Fetch product details to update master stock
-          const targetProductId = saleItem.product_id;
-          let pName = saleItem.product_name_snapshot || 'Producto Desconocido';
-          let pSku = saleItem.product_sku_snapshot || '';
-          let pCost = 0;
-          let beforeStock = 0;
-
-          if (targetProductId) {
-            const prod = db.prepare('SELECT name, sku, price_cost, stock FROM products WHERE id = ?').get(targetProductId) as any;
-            if (prod) {
-              pName = prod.name || pName;
-              pSku = prod.sku || pSku;
-              pCost = prod.price_cost || 0;
-              beforeStock = prod.stock || 0;
-
-              // Restore stock in master inventory
-              stockRestore.run(cappedQty, nowIso, targetProductId);
-              refundedProductIds.push(targetProductId);
-            }
-          }
-
-          const afterStock = beforeStock + cappedQty;
-
-          // F02: Calculate refund value based on net unit price after prorating general discounts
-          const grossUnitPrice = Number(saleItem.price) || 0;
-          const netUnitPrice = Math.max(0, grossUnitPrice * (1 - discountRatio));
-          let itemRefundValue = Math.round(cappedQty * netUnitPrice * 100) / 100;
-          // T19: Cap item refund against remaining budget so cumulative refund never exceeds original sale total
-          itemRefundValue = Math.min(itemRefundValue, remainingRefundBudget);
-          remainingRefundBudget = Math.max(0, remainingRefundBudget - itemRefundValue);
-          totalRefundAmount += itemRefundValue;
-
-          // T04: Unique per-item client operation id to avoid collision on multi-item returns
-          const itemClientOpId = effectiveClientOpId ? `${effectiveClientOpId}_item_${saleItem.id}` : null;
-
-          // FASE 4: Registrar en la tabla dedicada `sale_returns` SIN alterar el comprobante original de venta
-          const returnInsert = db.prepare(`
-            INSERT INTO sale_returns (
-              sale_id, sale_item_id, product_id, product_name, product_sku,
-              quantity, refund_amount, unit_price, reason, client_operation_id,
-              user_id, username, cashier_id, cashier_username, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            sale_id,
-            saleItem.id,
-            targetProductId,
-            pName,
-            pSku,
-            cappedQty,
-            itemRefundValue,
-            netUnitPrice,
-            item.reason || `Devolución de artículo de la venta #${sale_id}`,
-            itemClientOpId,
-            normUserId,
-            normUsername,
-            sId,
-            sName,
-            nowIso
-          );
-          returnRecords.push(returnInsert.lastInsertRowid);
-          refundedSaleItemIds.push(saleItem.id);
-
-          // Atomic Validation Step: Verify post-return inventory state
-          if (targetProductId) {
-            const postStockProd = db.prepare('SELECT stock FROM products WHERE id = ?').get(targetProductId) as any;
-            const actualStockAfter = postStockProd ? postStockProd.stock : 0;
-            if (actualStockAfter !== afterStock) {
-              throw new Error(`Inconsistencia atómica en el inventario del producto #${targetProductId}. Esperado: ${afterStock}, Encontrado: ${actualStockAfter}`);
+            const nowIso = getBoliviaISOString();
+            const originalSale = db.prepare('SELECT user_id, client_id, total, payment_method, currency, exchange_rate, discount FROM sales WHERE id = ?').get(sale_id) as any;
+            if (!originalSale) {
+              const notFoundErr = new Error(`El ticket #${sale_id} no fue encontrado.`);
+              (notFoundErr as any).statusCode = 404;
+              throw notFoundErr;
             }
 
-            reconciledItems.push({
-              product_id: targetProductId,
-              product_name: pName,
-              before_stock: beforeStock,
-              returned_quantity: cappedQty,
-              after_stock: actualStockAfter,
-              order_item_remaining: remainingToRefund - cappedQty,
-              reconciled: true
-            });
-          }
+            const normUserId = auditUser.userId || user_id || 1;
+            const normUsername = auditUser.userName || username || 'admin';
 
-          // Log returning item to inventory audit
-          if (targetProductId) {
-            const invRes = db.prepare(`
-              INSERT INTO inventory_audit_logs 
-              (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-              VALUES (?, ?, ?, 'ingreso_devolucion', ?, ?, ?, ?, ?, ?, ?)
-            `).run(targetProductId, pName, pSku, cappedQty, pCost, normUserId, normUsername, `Devolución #${sale_id}`, 'Reincorporación por devolución física (Fase 4)', nowIso);
-            invLogIds.push(invRes.lastInsertRowid);
+            const sId = originalSale.user_id || 1;
+            const sNameRow = db.prepare('SELECT username FROM users WHERE id = ?').get(sId) as any;
+            const sName = sNameRow?.username || 'Cajero';
 
-            // Flag if there's an active inventory physical session that includes this product
-            db.prepare(`
-              UPDATE inventory_count_items
-              SET had_movements_during_count = 1
-              WHERE product_id = ? AND inventory_count_id IN (
-                SELECT id FROM inventory_counts WHERE status = 'en_progreso'
-              )
-            `).run(targetProductId);
-          }
+            const allSaleItems = db.prepare('SELECT id, quantity, price FROM sale_items WHERE sale_id = ?').all(sale_id) as any[];
+            const grossSaleTotal = allSaleItems.reduce((acc, si) => acc + (Number(si.quantity) * Number(si.price)), 0);
+            const saleDiscount = Number(originalSale.discount) || 0;
+            const discountRatio = grossSaleTotal > 0 ? (saleDiscount / grossSaleTotal) : 0;
 
-          auditPayloads.push({
-            eventType: 'ingreso_devolucion',
-            category: 'inventario',
-            module: 'inventario',
-            action: 'Reincorporación de mercadería por devolución auditada',
-            severity: 'info',
-            entityType: 'producto',
-            entityId: targetProductId || sale_id,
-            entityName: pName,
-            userId: normUserId,
-            userName: normUsername,
-            userRole: auditUser.userRole || 'cajero',
-            quantityBefore: beforeStock,
-            quantityChanged: cappedQty,
-            quantityAfter: afterStock,
-            priceAfter: pCost,
-            reason: item.reason || `Devolución auditada de venta #${sale_id}`,
-            relatedTicket: `Devolución #${sale_id}`,
-            relatedProductId: targetProductId,
-            relatedSaleId: sale_id,
-            status: 'success'
+            const priorRefundsRow = db.prepare('SELECT COALESCE(SUM(refund_amount), 0) as total_refunded FROM sale_returns WHERE sale_id = ?').get(sale_id) as any;
+            const alreadyRefundedTotal = priorRefundsRow ? Number(priorRefundsRow.total_refunded) : 0;
+            const maxPossibleRefund = Math.max(0, Number(originalSale.total) - alreadyRefundedTotal);
+            let remainingRefundBudget = maxPossibleRefund;
+
+            let totalRefundAmount = 0;
+            const reconciledItems: any[] = [];
+            const refundedProductIds: any[] = [];
+            const refundedSaleItemIds: any[] = [];
+            const invLogIds: any[] = [];
+            const returnRecords: any[] = [];
+            const touchedCountItemIds: any[] = [];
+
+            for (const item of item_refunds) {
+              let saleItem: any = null;
+              if (item.sale_item_id) {
+                saleItem = db.prepare('SELECT id, product_id, quantity, price, product_name_snapshot, product_sku_snapshot FROM sale_items WHERE id = ? AND sale_id = ?').get(item.sale_item_id, sale_id);
+              }
+              if (!saleItem && item.product_id) {
+                saleItem = db.prepare('SELECT id, product_id, quantity, price, product_name_snapshot, product_sku_snapshot FROM sale_items WHERE sale_id = ? AND product_id = ?').get(sale_id, item.product_id);
+              }
+
+              if (!saleItem) {
+                const badItemErr = new Error(`El artículo solicitado (ID ${item.sale_item_id || item.product_id}) no pertenece a la venta #${sale_id}.`);
+                (badItemErr as any).statusCode = 400;
+                throw badItemErr;
+              }
+
+              const alreadyReturnedRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as returned_qty FROM sale_returns WHERE sale_item_id = ?').get(saleItem.id) as any;
+              const alreadyReturned = alreadyReturnedRow ? Number(alreadyReturnedRow.returned_qty) : 0;
+              const remainingToRefund = Math.max(0, Number(saleItem.quantity) - alreadyReturned);
+              const requestedQty = Number(item.quantity || 0);
+              const itemLabel = saleItem.product_name_snapshot || `Producto #${saleItem.product_id}`;
+
+              if (remainingToRefund <= 0) {
+                const exhaustedErr = new Error(`Devolución rechazada: El artículo "${itemLabel}" ya fue devuelto en su totalidad (${saleItem.quantity}/${saleItem.quantity} unidades).`);
+                (exhaustedErr as any).statusCode = 400;
+                throw exhaustedErr;
+              }
+              if (requestedQty <= 0 || requestedQty > remainingToRefund) {
+                const overRefundErr = new Error(`Devolución rechazada: Solicitas devolver ${requestedQty} unidad(es) de "${itemLabel}", pero solo quedan ${remainingToRefund} unidad(es) disponibles para devolución.`);
+                (overRefundErr as any).statusCode = 400;
+                throw overRefundErr;
+              }
+
+              const cappedQty = requestedQty;
+              const targetProductId = saleItem.product_id;
+              let pName = saleItem.product_name_snapshot || 'Producto Desconocido';
+              let pSku = saleItem.product_sku_snapshot || '';
+              let pCost = 0;
+              let beforeStock = 0;
+
+              if (targetProductId) {
+                const prod = db.prepare('SELECT name, sku, price_cost, stock FROM products WHERE id = ?').get(targetProductId) as any;
+                if (prod) {
+                  pName = prod.name || pName;
+                  pSku = prod.sku || pSku;
+                  pCost = prod.price_cost || 0;
+                  beforeStock = prod.stock || 0;
+
+                  stockRestore.run(cappedQty, nowIso, targetProductId);
+                  refundedProductIds.push(targetProductId);
+                }
+              }
+
+              const afterStock = beforeStock + cappedQty;
+
+              const grossUnitPrice = Number(saleItem.price) || 0;
+              const netUnitPrice = Math.max(0, grossUnitPrice * (1 - discountRatio));
+              let itemRefundValue = Math.round(cappedQty * netUnitPrice * 100) / 100;
+              itemRefundValue = Math.min(itemRefundValue, remainingRefundBudget);
+              remainingRefundBudget = Math.max(0, remainingRefundBudget - itemRefundValue);
+              totalRefundAmount += itemRefundValue;
+
+              const itemClientOpId = effectiveClientOpId ? `${effectiveClientOpId}_item_${saleItem.id}` : null;
+
+              const returnInsert = db.prepare(`
+                INSERT INTO sale_returns (
+                  sale_id, sale_item_id, product_id, product_name, product_sku,
+                  quantity, refund_amount, unit_price, reason, client_operation_id,
+                  user_id, username, cashier_id, cashier_username, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                sale_id,
+                saleItem.id,
+                targetProductId,
+                pName,
+                pSku,
+                cappedQty,
+                itemRefundValue,
+                netUnitPrice,
+                item.reason || `Devolución de artículo de la venta #${sale_id}`,
+                itemClientOpId,
+                normUserId,
+                normUsername,
+                sId,
+                sName,
+                nowIso
+              );
+              returnRecords.push(returnInsert.lastInsertRowid);
+              refundedSaleItemIds.push(saleItem.id);
+
+              if (targetProductId) {
+                const postStockProd = db.prepare('SELECT stock FROM products WHERE id = ?').get(targetProductId) as any;
+                const actualStockAfter = postStockProd ? postStockProd.stock : 0;
+                if (actualStockAfter !== afterStock) {
+                  throw new Error(`Inconsistencia atómica en el inventario del producto #${targetProductId}. Esperado: ${afterStock}, Encontrado: ${actualStockAfter}`);
+                }
+
+                reconciledItems.push({
+                  product_id: targetProductId,
+                  product_name: pName,
+                  before_stock: beforeStock,
+                  returned_quantity: cappedQty,
+                  after_stock: actualStockAfter,
+                  order_item_remaining: remainingToRefund - cappedQty,
+                  reconciled: true
+                });
+
+                const invRes = db.prepare(`
+                  INSERT INTO inventory_audit_logs 
+                  (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                  VALUES (?, ?, ?, 'ingreso_devolucion', ?, ?, ?, ?, ?, ?, ?)
+                `).run(targetProductId, pName, pSku, cappedQty, pCost, normUserId, normUsername, `Devolución #${sale_id}`, 'Reincorporación por devolución física (Fase 4)', nowIso);
+                invLogIds.push(invRes.lastInsertRowid);
+
+                const activeItems = db.prepare(`
+                  SELECT id FROM inventory_count_items
+                  WHERE product_id = ? AND inventory_count_id IN (SELECT id FROM inventory_counts WHERE status = 'en_progreso')
+                `).all(targetProductId) as any[];
+                for (const ai of activeItems) touchedCountItemIds.push(ai.id);
+
+                db.prepare(`
+                  UPDATE inventory_count_items
+                  SET had_movements_during_count = 1
+                  WHERE product_id = ? AND inventory_count_id IN (
+                    SELECT id FROM inventory_counts WHERE status = 'en_progreso'
+                  )
+                `).run(targetProductId);
+              }
+
+              auditPayloads.push({
+                eventType: 'ingreso_devolucion',
+                category: 'inventario',
+                module: 'inventario',
+                action: 'Reincorporación de mercadería por devolución auditada',
+                severity: 'info',
+                entityType: 'producto',
+                entityId: targetProductId || sale_id,
+                entityName: pName,
+                userId: auditUser.userId || normUserId,
+                userName: auditUser.userName || normUsername,
+                userRole: auditUser.userRole || 'cajero',
+                quantityBefore: beforeStock,
+                quantityChanged: cappedQty,
+                quantityAfter: afterStock,
+                priceAfter: pCost,
+                reason: item.reason || `Devolución auditada de venta #${sale_id}`,
+                relatedTicket: `Devolución #${sale_id}`,
+                relatedProductId: targetProductId,
+                relatedSaleId: sale_id,
+                status: 'success'
+              });
+            }
+
+            if (returnRecords.length === 0) {
+              const emptyErr = new Error("No se procesaron artículos válidos para devolución.");
+              (emptyErr as any).statusCode = 400;
+              throw emptyErr;
+            }
+
+            try {
+              const totalSoldUnitsRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as total_qty FROM sale_items WHERE sale_id = ?').get(sale_id) as any;
+              const totalReturnedUnitsRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as returned_qty FROM sale_returns WHERE sale_id = ?').get(sale_id) as any;
+              const totalSoldUnits = Number(totalSoldUnitsRow?.total_qty || 0);
+              const totalReturnedUnits = Number(totalReturnedUnitsRow?.returned_qty || 0);
+              if (totalSoldUnits > 0 && totalReturnedUnits >= totalSoldUnits && returnRecords.length > 0) {
+                const residual = Math.round((maxPossibleRefund - totalRefundAmount) * 100) / 100;
+                if (Math.abs(residual) > 0) {
+                  totalRefundAmount = Math.round((totalRefundAmount + residual) * 100) / 100;
+                  const lastReturnId = returnRecords[returnRecords.length - 1];
+                  db.prepare('UPDATE sale_returns SET refund_amount = ROUND(refund_amount + ?, 2) WHERE id = ?').run(residual, lastReturnId);
+                }
+              }
+            } catch (_) {}
+
+            let updatedClientId: any = null;
+            let pointsReverted = 0;
+            const refundRate = Number(originalSale.exchange_rate || 6.96);
+            if (originalSale.client_id && totalRefundAmount > 0) {
+              const netRetainedBefore = Math.max(0, Number(originalSale.total) - alreadyRefundedTotal);
+              const netRetainedAfter = Math.max(0, netRetainedBefore - totalRefundAmount);
+              const retainedBsBefore = originalSale.currency === 'USD' ? (netRetainedBefore * refundRate) : netRetainedBefore;
+              const retainedBsAfter = originalSale.currency === 'USD' ? (netRetainedAfter * refundRate) : netRetainedAfter;
+              const pointsBefore = Math.floor(retainedBsBefore / 10);
+              const pointsAfter = Math.floor(retainedBsAfter / 10);
+              pointsReverted = Math.max(0, pointsBefore - pointsAfter);
+              if (pointsReverted > 0) {
+                db.prepare('UPDATE clients SET points = MAX(0, points - ?) WHERE id = ?').run(pointsReverted, originalSale.client_id);
+                updatedClientId = originalSale.client_id;
+              }
+            }
+
+            let cashRefundAmount = totalRefundAmount;
+            let updatedArId: any = null;
+            if (originalSale.payment_method === 'Crédito') {
+              const arRecord = db.prepare('SELECT id, total_amount, paid_amount, remaining_amount, status FROM accounts_receivable WHERE sale_id = ?').get(sale_id) as any;
+              if (arRecord) {
+                const oldRemaining = Number(arRecord.remaining_amount) || 0;
+                const debtDeduction = Math.min(totalRefundAmount, oldRemaining);
+                const newRemaining = Math.max(0, Math.round((oldRemaining - debtDeduction) * 100) / 100);
+                const excessCash = Math.max(0, Math.round((totalRefundAmount - debtDeduction) * 100) / 100);
+
+                const newStatus = (newRemaining <= 0 && Number(arRecord.paid_amount) <= 0) ? 'anulado' : (newRemaining <= 0 ? 'pagado' : 'pendiente');
+                db.prepare(`
+                  UPDATE accounts_receivable
+                  SET remaining_amount = ?, status = ?
+                  WHERE id = ?
+                `).run(newRemaining, newStatus, arRecord.id);
+                updatedArId = arRecord.id;
+                cashRefundAmount = excessCash;
+              }
+            }
+
+            let refMovId: any = null;
+            let refAccId: any = null;
+
+            if (cashRefundAmount > 0) {
+              const refundAmountInBs = originalSale.currency === 'USD' ? (cashRefundAmount * refundRate) : cashRefundAmount;
+
+              db.prepare(`
+                INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
+                VALUES (?, ?, 0.0)
+              `).run(sId, sName);
+
+              const origAccRow = db.prepare('SELECT id, current_balance FROM cash_accounts WHERE seller_id = ?').get(sId) as any;
+              const origBalance = Number(origAccRow?.current_balance || 0);
+
+              let targetDrawerSellerId = sId;
+              let refundMovementNote = `Reembolso por devolución de venta #${sale_id}`;
+
+              if (origBalance < refundAmountInBs && normUserId && Number(normUserId) !== Number(sId)) {
+                db.prepare(`
+                  INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
+                  VALUES (?, ?, 0.0)
+                `).run(Number(normUserId), normUsername);
+                const activeAccRow = db.prepare('SELECT id, current_balance FROM cash_accounts WHERE seller_id = ?').get(Number(normUserId)) as any;
+                if (Number(activeAccRow?.current_balance || 0) > 0) {
+                  targetDrawerSellerId = Number(normUserId);
+                  refundMovementNote = `Reembolso por devolución de venta #${sale_id} (Desembolsado por cajero activo @${normUsername} por caja liquidada de @${sName})`;
+                }
+              }
+
+              const movResult = db.prepare(`
+                INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                VALUES (?, ?, 'devolucion', ?, ?, ?, 'pendiente', ?)
+              `).run(
+                targetDrawerSellerId,
+                sale_id,
+                -cashRefundAmount,
+                originalSale.currency || 'BOB',
+                originalSale.payment_method || 'Efectivo',
+                refundMovementNote
+              );
+              refMovId = movResult.lastInsertRowid;
+
+              db.prepare(`
+                UPDATE cash_accounts
+                SET current_balance = MAX(0, current_balance - ?), updated_at = CURRENT_TIMESTAMP
+                WHERE seller_id = ?
+              `).run(refundAmountInBs, targetDrawerSellerId);
+
+              const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(targetDrawerSellerId) as any;
+              refAccId = accRow?.id;
+            }
+
+            if (effectiveClientOpId) {
+              try {
+                db.prepare(`
+                  INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                  VALUES (?, 'refund', ?, ?, 'completed', ?)
+                `).run(effectiveClientOpId, refundPayloadHash, JSON.stringify({ success: true, totalRefundAmount, pointsReverted, inventoryReconciliation: reconciledItems }), nowIso);
+              } catch (_) {}
+            }
+
+            return { refAccId, refMovId, updatedArId, updatedClientId, pointsReverted, totalRefundAmount, reconciledItems, refundedProductIds, refundedSaleItemIds, invLogIds, returnRecords, touchedCountItemIds, isDuplicate: false };
           });
-        }
 
-        if (returnRecords.length === 0) {
-          const emptyErr = new Error("No se procesaron artículos válidos para devolución.");
-          (emptyErr as any).statusCode = 400;
-          throw emptyErr;
-        }
+          const txRefund = refundTrx() as any;
+          if (txRefund.isDuplicate) {
+            return {
+              isDuplicate: true,
+              response: txRefund,
+              syncMap: {},
+            };
+          }
 
-        // Y13: Reconcile exact historical rounding residual when 100% of remaining units of the sale have been returned
-        try {
-          const totalSoldUnitsRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as total_qty FROM sale_items WHERE sale_id = ?').get(sale_id) as any;
-          const totalReturnedUnitsRow = db.prepare('SELECT COALESCE(SUM(quantity), 0) as returned_qty FROM sale_returns WHERE sale_id = ?').get(sale_id) as any;
-          const totalSoldUnits = Number(totalSoldUnitsRow?.total_qty || 0);
-          const totalReturnedUnits = Number(totalReturnedUnitsRow?.returned_qty || 0);
-          if (totalSoldUnits > 0 && totalReturnedUnits >= totalSoldUnits && returnRecords.length > 0) {
-            const residual = Math.round((maxPossibleRefund - totalRefundAmount) * 100) / 100;
-            if (Math.abs(residual) > 0) {
-              totalRefundAmount = Math.round((totalRefundAmount + residual) * 100) / 100;
-              const lastReturnId = returnRecords[returnRecords.length - 1];
-              db.prepare('UPDATE sale_returns SET refund_amount = ROUND(refund_amount + ?, 2) WHERE id = ?').run(residual, lastReturnId);
+          const { refAccId, refMovId, updatedArId, updatedClientId, pointsReverted, totalRefundAmount, reconciledItems, refundedProductIds, refundedSaleItemIds, invLogIds, returnRecords, touchedCountItemIds } = txRefund;
+
+          const sysAuditLogs: any[] = [
+            ...auditPayloads,
+            {
+              eventType: 'devolucion_venta',
+              category: 'ventas',
+              module: 'ventas',
+              action: 'Procesamiento de Devolución',
+              severity: 'warning',
+              entityType: 'venta',
+              entityId: sale_id,
+              entityName: `Devolución de Ticket Venta #${sale_id}`,
+              userId: auditUser.userId || user_id || 1,
+              userName: auditUser.userName || username || 'admin',
+              userRole: auditUser.userRole || 'admin',
+              reason: `Devolución de artículos de la venta #${sale_id}${pointsReverted > 0 ? ` (Puntos revertidos: -${pointsReverted})` : ''}`,
+              relatedTicket: `Devolución #${sale_id}`,
+              status: 'success'
             }
-          }
-        } catch (_) {}
+          ];
 
-        // Revert proportional client loyalty points earned on the refunded portion of the sale
-        let updatedClientId: any = null;
-        let pointsReverted = 0;
-        const refundRate = Number(originalSale.exchange_rate || 6.96);
-        if (originalSale.client_id && totalRefundAmount > 0) {
-          const netRetainedBefore = Math.max(0, Number(originalSale.total) - alreadyRefundedTotal);
-          const netRetainedAfter = Math.max(0, netRetainedBefore - totalRefundAmount);
-          const retainedBsBefore = originalSale.currency === 'USD' ? (netRetainedBefore * refundRate) : netRetainedBefore;
-          const retainedBsAfter = originalSale.currency === 'USD' ? (netRetainedAfter * refundRate) : netRetainedAfter;
-          const pointsBefore = Math.floor(retainedBsBefore / 10);
-          const pointsAfter = Math.floor(retainedBsAfter / 10);
-          pointsReverted = Math.max(0, pointsBefore - pointsAfter);
-          if (pointsReverted > 0) {
-            db.prepare('UPDATE clients SET points = MAX(0, points - ?) WHERE id = ?').run(pointsReverted, originalSale.client_id);
-            updatedClientId = originalSale.client_id;
-          }
+          const syncMap: Record<string, any[]> = {
+            sales: [sale_id],
+          };
+          if (refAccId) syncMap.cash_accounts = [refAccId];
+          if (refMovId) syncMap.cash_movements = [refMovId];
+          if (updatedArId) syncMap.accounts_receivable = [updatedArId];
+          if (updatedClientId) syncMap.clients = [updatedClientId];
+          if (returnRecords && returnRecords.length > 0) syncMap.sale_returns = returnRecords;
+          if (refundedProductIds.length > 0) syncMap.products = Array.from(new Set(refundedProductIds));
+          if (refundedSaleItemIds.length > 0) syncMap.sale_items = Array.from(new Set(refundedSaleItemIds));
+          if (invLogIds.length > 0) syncMap.inventory_audit_logs = invLogIds;
+          if (touchedCountItemIds.length > 0) syncMap.inventory_count_items = Array.from(new Set(touchedCountItemIds));
+
+          return {
+            response: { success: true, totalRefundAmount, pointsReverted, inventoryReconciliation: reconciledItems },
+            syncMap,
+            sysAuditLogs,
+            afterCommit: () => {
+              incrementInventoryVersion();
+            },
+          };
         }
-
-        // F04: Deducir de cuenta por cobrar si la venta original fue a crédito
-        let cashRefundAmount = totalRefundAmount;
-        let updatedArId: any = null;
-        if (originalSale.payment_method === 'Crédito') {
-          const arRecord = db.prepare('SELECT id, total_amount, paid_amount, remaining_amount, status FROM accounts_receivable WHERE sale_id = ?').get(sale_id) as any;
-          if (arRecord) {
-            const oldRemaining = Number(arRecord.remaining_amount) || 0;
-            const debtDeduction = Math.min(totalRefundAmount, oldRemaining);
-            const newRemaining = Math.max(0, Math.round((oldRemaining - debtDeduction) * 100) / 100);
-            const excessCash = Math.max(0, Math.round((totalRefundAmount - debtDeduction) * 100) / 100);
-
-            const newStatus = (newRemaining <= 0 && Number(arRecord.paid_amount) <= 0) ? 'anulado' : (newRemaining <= 0 ? 'pagado' : 'pendiente');
-            db.prepare(`
-              UPDATE accounts_receivable
-              SET remaining_amount = ?, status = ?
-              WHERE id = ?
-            `).run(newRemaining, newStatus, arRecord.id);
-            updatedArId = arRecord.id;
-
-            // Solo reintegrar efectivo por la porción que el cliente ya había pagado en exceso de la deuda restante
-            cashRefundAmount = excessCash;
-          }
-        }
-
-        // Record cash movement and update cashier drawer balance if cash is actually refunded
-        let refMovId: any = null;
-        let refAccId: any = null;
-
-        if (cashRefundAmount > 0) {
-          // F01: Calcular el equivalente en BOB a deducir del saldo de caja usando la tasa histórica de la venta original
-          const refundAmountInBs = originalSale.currency === 'USD' ? (cashRefundAmount * refundRate) : cashRefundAmount;
-
-          // Ensure original seller's cash account exists
-          db.prepare(`
-            INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
-            VALUES (?, ?, 0.0)
-          `).run(sId, sName);
-
-          const origAccRow = db.prepare('SELECT id, current_balance FROM cash_accounts WHERE seller_id = ?').get(sId) as any;
-          const origBalance = Number(origAccRow?.current_balance || 0);
-
-          let targetDrawerSellerId = sId;
-          let targetDrawerSellerName = sName;
-          let refundMovementNote = `Reembolso por devolución de venta #${sale_id}`;
-
-          // Smart drawer routing: if original seller already settled their drawer (0 or insufficient balance)
-          // and a different active operator is processing the refund with an active drawer balance, deduct from active operator
-          if (origBalance < refundAmountInBs && normUserId && Number(normUserId) !== Number(sId)) {
-            db.prepare(`
-              INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
-              VALUES (?, ?, 0.0)
-            `).run(Number(normUserId), normUsername);
-            const activeAccRow = db.prepare('SELECT id, current_balance FROM cash_accounts WHERE seller_id = ?').get(Number(normUserId)) as any;
-            if (Number(activeAccRow?.current_balance || 0) > 0) {
-              targetDrawerSellerId = Number(normUserId);
-              targetDrawerSellerName = normUsername;
-              refundMovementNote = `Reembolso por devolución de venta #${sale_id} (Desembolsado por cajero activo @${normUsername} por caja liquidada de @${sName})`;
-            }
-          }
-
-          // Record refund movement on target drawer
-          const movResult = db.prepare(`
-            INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-            VALUES (?, ?, 'devolucion', ?, ?, ?, 'pendiente', ?)
-          `).run(
-            targetDrawerSellerId,
-            sale_id,
-            -cashRefundAmount,
-            originalSale.currency || 'BOB',
-            originalSale.payment_method || 'Efectivo',
-            refundMovementNote
-          );
-          refMovId = movResult.lastInsertRowid;
-
-          // Update target drawer's cash balance (current_balance está en BOB)
-          db.prepare(`
-            UPDATE cash_accounts
-            SET current_balance = MAX(0, current_balance - ?), updated_at = CURRENT_TIMESTAMP
-            WHERE seller_id = ?
-          `).run(refundAmountInBs, targetDrawerSellerId);
-
-          const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(targetDrawerSellerId) as any;
-          refAccId = accRow?.id;
-        }
-
-        if (effectiveClientOpId) {
-          try {
-            db.prepare(`
-              INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-              VALUES (?, 'refund', ?, ?, 'completed', ?)
-            `).run(effectiveClientOpId, refundPayloadHash, JSON.stringify({ success: true, totalRefundAmount, pointsReverted, inventoryReconciliation: reconciledItems }), nowIso);
-          } catch (_) {}
-        }
-
-        return { refAccId, refMovId, updatedArId, updatedClientId, pointsReverted, totalRefundAmount, reconciledItems, refundedProductIds, refundedSaleItemIds, invLogIds, returnRecords, isDuplicate: false };
       });
 
-      const txRefund = refundTrx() as any;
-      if (txRefund.isDuplicate) {
-        return res.json(txRefund);
-      }
-      const { refAccId, refMovId, updatedArId, updatedClientId, pointsReverted, totalRefundAmount, reconciledItems, refundedProductIds, refundedSaleItemIds, invLogIds, returnRecords } = txRefund;
-
-      // Write advanced audit logs for each refunded product item
-      const auditUser = (req as any).auditUser || {};
-      for (const payload of auditPayloads) {
-        try {
-          insertSystemAuditLog({
-            ...payload,
-            userId: auditUser.userId || payload.userId,
-            userName: auditUser.userName || payload.userName,
-            userRole: auditUser.userRole || payload.userRole
-          });
-        } catch (auditErr: any) {
-          console.warn("[Audit Error] Failed to write advanced refund audit:", auditErr.message);
-        }
-      }
-
-      // Also log a general refund event
-      try {
-        insertSystemAuditLog({
-          eventType: 'devolucion_venta',
-          category: 'ventas',
-          module: 'ventas',
-          action: 'Procesamiento de Devolución',
-          severity: 'warning',
-          entityType: 'venta',
-          entityId: sale_id,
-          entityName: `Devolución de Ticket Venta #${sale_id}`,
-          userId: auditUser.userId || user_id || 1,
-          userName: auditUser.userName || username || 'admin',
-          userRole: auditUser.userRole || 'admin',
-          reason: `Devolución de artículos de la venta #${sale_id}${pointsReverted > 0 ? ` (Puntos revertidos: -${pointsReverted})` : ''}`,
-          relatedTicket: `Devolución #${sale_id}`,
-          status: 'success'
-        });
-      } catch (genAuditErr: any) {
-        console.warn("[Audit Error] Failed to write general refund audit:", genAuditErr.message);
-      }
-
-      const syncMap: Record<string, any[]> = {
-        sales: [sale_id],
-        cash_accounts: refAccId ? [refAccId] : [],
-        cash_movements: refMovId ? [refMovId] : []
-      };
-      if (updatedArId) {
-        syncMap.accounts_receivable = [updatedArId];
-      }
-      if (updatedClientId) {
-        syncMap.clients = [updatedClientId];
-      }
-      // F05: Include sale_returns in explicit replication map
-      if (returnRecords && returnRecords.length > 0) {
-        syncMap.sale_returns = returnRecords;
-      }
-      if (refundedProductIds.length > 0) {
-        syncMap.products = Array.from(new Set(refundedProductIds));
-      }
-      if (refundedSaleItemIds.length > 0) {
-        syncMap.sale_items = Array.from(new Set(refundedSaleItemIds));
-      }
-      if (invLogIds.length > 0) {
-        syncMap.inventory_audit_logs = invLogIds;
-      }
-
-      syncAfterWrite(syncMap);
-      incrementInventoryVersion();
-      res.json({ success: true, totalRefundAmount, pointsReverted, inventoryReconciliation: reconciledItems });
+      res.json(atomicRes.response);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación de devolución ya fue utilizada con datos diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       if (e.statusCode === 400 || e.statusCode === 404) {
         return res.status(e.statusCode).json({ error: e.message });
@@ -8381,12 +8558,28 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           }
         }
 
-        const saleInsert = db.prepare('INSERT INTO sales (total, discount, payment_method, user_id, client_id, exchange_rate, currency, cierre_id, notes, client_operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)');
-        const itemInsert = db.prepare('INSERT INTO sale_items (sale_id, product_id, quantity, price, cost, product_name_snapshot, product_sku_snapshot, subtotal_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-        const stockUpdate = db.prepare('UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?');
+        const saleProductIdsForWatch = items
+          .map((it: any) => Number(it?.product_id))
+          .filter((n: number) => Number.isFinite(n) && n > 0);
+        const auditUser = (req as any).auditUser || {};
 
-        const auditPayloads: any[] = [];
-        const transaction = db.transaction(() => {
+        const atomicRes = await runAtomicCloudOperation({
+          userContext: extractUserContext(req),
+          clientOperationId: clientOpId,
+          watchSnapshots: {
+            products: saleProductIdsForWatch,
+            clients: client_id ? [Number(client_id)] : [],
+            cashAccounts: 'all',
+            inventoryCountItemsActive: true,
+            offlinePendingSalesByOpId: clientOpId ? [String(clientOpId)] : undefined,
+          },
+          executeLocal: () => {
+            const saleInsert = db.prepare('INSERT INTO sales (total, discount, payment_method, user_id, client_id, exchange_rate, currency, cierre_id, notes, client_operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)');
+            const itemInsert = db.prepare('INSERT INTO sale_items (sale_id, product_id, quantity, price, cost, product_name_snapshot, product_sku_snapshot, subtotal_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+            const stockUpdate = db.prepare('UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?');
+
+            const auditPayloads: any[] = [];
+            const transaction = db.transaction(() => {
           // C02 & S06 & K07 & B04 & D03 & D04 & Y10 & T18: Atomic transactional check
           if (clientOpId) {
             const txCheck = checkSaleIdempotency();
@@ -8617,102 +8810,120 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             `).run(clientOpId, canonicalSaleHash, JSON.stringify({ success: true, saleId, total: safeTotal }), nowIso);
             reconcilePendingOfflineByOpId(clientOpId, saleId);
           }
-          return { saleId, itemIds, productIds, arId, cpId, accId, movId, movIds, inventoryAuditLogIds, isDuplicate: false };
+              return { saleId, itemIds, productIds, arId, cpId, accId, movId, movIds, inventoryAuditLogIds, isDuplicate: false };
+            });
+
+            const txResult = transaction() as any;
+            if (txResult.isDuplicate) {
+              return {
+                isDuplicate: true,
+                response: txResult,
+                syncMap: {},
+              };
+            }
+            const { saleId, itemIds, productIds, arId, cpId, accId, movId, movIds, inventoryAuditLogIds } = txResult;
+
+            const sysAuditLogs: any[] = [
+              ...auditPayloads.map((payload) => ({
+                ...payload,
+                userId: auditUser.userId || payload.userId,
+                userName: auditUser.userName || payload.userName,
+                userRole: auditUser.userRole || payload.userRole,
+              })),
+              {
+                eventType: 'salida_venta',
+                category: 'ventas',
+                module: 'ventas',
+                action: 'Registro de Venta',
+                severity: 'info',
+                entityType: 'venta',
+                entityId: saleId,
+                entityName: `Ticket Venta #${saleId}`,
+                userId: auditUser.userId || user_id,
+                userName: auditUser.userName || uName,
+                userRole: auditUser.userRole || uRole,
+                priceBefore: totalWasRecalculated ? clientSentTotal : safeTotal,
+                priceAfter: safeTotal,
+                reason: totalWasRecalculated
+                  ? `${notes || 'Venta realizada en el mostrador del POS'} [MATH_PRECISION_ENFORCED: Total recalculado de ${clientSentTotal} a ${safeTotal}]`
+                  : (notes || 'Venta realizada en el mostrador del POS'),
+                relatedTicket: `Venta #${saleId}`,
+                afterData: {
+                  total: safeTotal,
+                  client_sent_total: totalWasRecalculated ? clientSentTotal : undefined,
+                  discount: safeDiscount,
+                  payment_method,
+                  client_id,
+                  currency: safeCurrency,
+                  exchange_rate: currentRate,
+                  item_count: items.length
+                },
+                status: 'success'
+              }
+            ];
+
+            let touchedCountItemIds: number[] = [];
+            try {
+              const uniquePids = Array.from(new Set(productIds.map((p: any) => Number(p)).filter((n: number) => Number.isFinite(n) && n > 0)));
+              if (uniquePids.length > 0) {
+                const ph = uniquePids.map(() => '?').join(', ');
+                const touchedRows = db.prepare(`
+                  SELECT id FROM inventory_count_items
+                  WHERE product_id IN (${ph}) AND had_movements_during_count = 1
+                    AND inventory_count_id IN (SELECT id FROM inventory_counts WHERE status = 'en_progreso')
+                `).all(...uniquePids) as any[];
+                touchedCountItemIds = touchedRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
+              }
+            } catch (_) {}
+
+            const syncMap: Record<string, any[]> = {
+              sales: [saleId],
+              sale_items: itemIds,
+              products: productIds,
+              cash_accounts: accId ? [accId] : [],
+              cash_movements: Array.isArray(movIds) && movIds.length > 0 ? movIds : (movId ? [movId] : []),
+              inventory_audit_logs: inventoryAuditLogIds,
+            };
+            if (client_id) {
+              syncMap.clients = [client_id];
+            }
+            if (arId) {
+              syncMap.accounts_receivable = [arId];
+            }
+            if (cpId) {
+              syncMap.credit_payments = [cpId];
+            }
+            if (touchedCountItemIds.length > 0) {
+              syncMap.inventory_count_items = touchedCountItemIds;
+            }
+
+            return {
+              response: {
+                success: true,
+                saleId,
+                total: safeTotal,
+                recalculatedFromClientTotal: totalWasRecalculated ? clientSentTotal : undefined,
+              },
+              syncMap,
+              sysAuditLogs,
+              afterCommit: () => {
+                for (const productId of productIds) {
+                  checkAndNotifyLowStock(productId);
+                }
+                incrementInventoryVersion();
+              },
+            };
+          }
         });
 
-        const txResult = transaction() as any;
-        if (txResult.isDuplicate) {
-          reconcilePendingOfflineByOpId(clientOpId, txResult.saleId);
-          return res.json(txResult);
-        }
-        const { saleId, itemIds, productIds, arId, cpId, accId, movId, movIds, inventoryAuditLogIds } = txResult;
-
-        // Write advanced audit logs for each sold product item
-        const systemAuditLogIds: any[] = [];
-        const auditUser = (req as any).auditUser || {};
-        for (const payload of auditPayloads) {
-          try {
-            const sysId = insertSystemAuditLog({
-              ...payload,
-              userId: auditUser.userId || payload.userId,
-              userName: auditUser.userName || payload.userName,
-              userRole: auditUser.userRole || payload.userRole
-            });
-            if (sysId) {
-              systemAuditLogIds.push(sysId);
-            }
-          } catch (auditErr: any) {
-            console.warn("[Audit Error] Failed to write advanced sold item audit:", auditErr.message);
-          }
+        if (atomicRes.isDuplicate) {
+          reconcilePendingOfflineByOpId(clientOpId, atomicRes.response?.saleId);
+          return res.json(atomicRes.response);
         }
 
-        // Audit sale registration
-        try {
-          const mainSysId = insertSystemAuditLog({
-            eventType: 'salida_venta',
-            category: 'ventas',
-            module: 'ventas',
-            action: 'Registro de Venta',
-            severity: 'info',
-            entityType: 'venta',
-            entityId: saleId,
-            entityName: `Ticket Venta #${saleId}`,
-            userId: auditUser.userId || user_id,
-            userName: auditUser.userName || uName,
-            userRole: auditUser.userRole || uRole,
-            priceBefore: totalWasRecalculated ? clientSentTotal : safeTotal,
-            priceAfter: safeTotal,
-            reason: totalWasRecalculated
-              ? `${notes || 'Venta realizada en el mostrador del POS'} [MATH_PRECISION_ENFORCED: Total recalculado de ${clientSentTotal} a ${safeTotal}]`
-              : (notes || 'Venta realizada en el mostrador del POS'),
-            relatedTicket: `Venta #${saleId}`,
-            afterData: {
-              total: safeTotal,
-              client_sent_total: totalWasRecalculated ? clientSentTotal : undefined,
-              discount: safeDiscount,
-              payment_method,
-              client_id,
-              currency: safeCurrency,
-              exchange_rate: currentRate,
-              item_count: items.length
-            },
-            status: 'success'
-          });
-          if (mainSysId) {
-            systemAuditLogIds.push(mainSysId);
-          }
-        } catch (auditErr: any) {
-          console.warn("[Audit Error] Failed to log sale audit:", auditErr.message);
-        }
+        const { saleId } = atomicRes.response;
 
-        for (const productId of productIds) {
-          checkAndNotifyLowStock(productId);
-        }
-
-        // Build targeted sync map
-        const syncMap: Record<string, any[]> = {
-          sales: [saleId],
-          sale_items: itemIds,
-          products: productIds,
-          cash_accounts: accId ? [accId] : [],
-          cash_movements: Array.isArray(movIds) && movIds.length > 0 ? movIds : (movId ? [movId] : []),
-          inventory_audit_logs: inventoryAuditLogIds,
-          system_audit_logs: systemAuditLogIds
-        };
-        if (client_id) {
-          syncMap.clients = [client_id];
-        }
-        if (arId) {
-          syncMap.accounts_receivable = [arId];
-        }
-        if (cpId) {
-          syncMap.credit_payments = [cpId];
-        }
-
-        syncAfterWrite(syncMap);
-        incrementInventoryVersion();
-
-        // Dispatch real-time Web Push notification to Owner and Administrators
+        // Dispatch real-time Web Push notification to Owner and Administrators ONLY after cloud commit
         notifyAdminsOfSaleEvent({
           eventType: 'venta_pos',
           referenceId: saleId,
@@ -8725,12 +8936,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           sellerId: effectiveUserId
         }).catch(() => {});
 
-        res.json({
-          success: true,
-          saleId,
-          total: safeTotal,
-          recalculatedFromClientTotal: totalWasRecalculated ? clientSentTotal : undefined
-        });
+        res.json(atomicRes.response);
     } catch (e: any) {
       console.error("[Sales API Failure]:", e);
       if (e.message === 'BLOCKED_INCIDENT_399') {
@@ -8738,6 +8944,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       }
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación ya fue utilizada con datos comerciales diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       res.status(500).json({ error: e.message });
     }
@@ -8817,7 +9026,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  app.post("/api/accounts-receivable/:id/pay", (req, res) => {
+  app.post("/api/accounts-receivable/:id/pay", async (req, res) => {
     if (isKioskLockedRequest(req)) {
       return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite registrar abonos de crédito desde Kiosco." });
     }
@@ -8929,156 +9138,182 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
       const amountInBs = payCurrency === 'USD' ? Math.round(actualPayReceived * payRate * 100) / 100 : actualPayReceived;
 
-      const txPay = db.transaction(() => {
-        // F07 & Y04 & T06: Atomic check in processed_operations
-        if (effectiveClientOpId) {
-          const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
-          if (existingOp && existingOp.response_body) {
-            if (existingOp.payload_hash && existingOp.payload_hash !== arPayHash) {
-              const conflictErr = new Error("CONFLICT_409");
-              (conflictErr as any).statusCode = 409;
-              throw conflictErr;
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: effectiveClientOpId,
+        watchSnapshots: {
+          accountsReceivable: [Number(id)],
+          cashAccounts: 'all',
+        },
+        executeLocal: () => {
+          const txPay = db.transaction(() => {
+            if (effectiveClientOpId) {
+              const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
+              if (existingOp && existingOp.response_body) {
+                if (existingOp.payload_hash && existingOp.payload_hash !== arPayHash) {
+                  const conflictErr = new Error("CONFLICT_409");
+                  (conflictErr as any).statusCode = 409;
+                  throw conflictErr;
+                }
+                return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
+              }
             }
-            return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
-          }
-        }
-        ensureSafeAutoincrementSequence(db, ['credit_payments', 'cash_movements']);
+            ensureSafeAutoincrementSequence(db, ['credit_payments', 'cash_movements']);
 
-        const paymentNote = notes || (payCurrency !== saleCurrency 
-          ? `Abono de ${actualPayReceived} ${payCurrency} (Equivalente a ${actualDebtReduction} ${saleCurrency} a t/c ${payRate})` 
-          : 'Abono realizado');
+            const paymentNote = notes || (payCurrency !== saleCurrency
+              ? `Abono de ${actualPayReceived} ${payCurrency} (Equivalente a ${actualDebtReduction} ${saleCurrency} a t/c ${payRate})`
+              : 'Abono realizado');
 
-        // N10: Persist structured currency, exchange_rate, and debt_reduction metadata in credit_payments
-        const result = db.prepare(`
-          INSERT INTO credit_payments (account_receivable_id, amount, currency, exchange_rate, debt_reduction, payment_method, user_id, notes, client_operation_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, actualPayReceived, payCurrency, payRate, actualDebtReduction, payment_method || 'Efectivo', user_id || 1, paymentNote, effectiveClientOpId);
+            const result = db.prepare(`
+              INSERT INTO credit_payments (account_receivable_id, amount, currency, exchange_rate, debt_reduction, payment_method, user_id, notes, client_operation_id)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(id, actualPayReceived, payCurrency, payRate, actualDebtReduction, payment_method || 'Efectivo', user_id || 1, paymentNote, effectiveClientOpId);
 
-        db.prepare(`
-          UPDATE accounts_receivable
-          SET paid_amount = ?, remaining_amount = ?, status = ?
-          WHERE id = ?
-        `).run(newPaidAmount, newRemainingAmount, newStatus, id);
-
-        const currentActiveUserId = Number(req.headers['x-user-id']) || Number(user_id) || 1;
-        const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(currentActiveUserId) as any;
-        const sName = sellerRow?.username || 'Cajero';
-
-        // Ensure seller's cash account exists
-        db.prepare(`
-          INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
-          VALUES (?, ?, 0.0)
-        `).run(currentActiveUserId, sName);
-
-        // Record the cash movement in actual received currency (split into Efectivo + Transferencia when Mixto)
-        const movIds: any[] = [];
-        if (payment_method === 'Mixto') {
-          const splitCheck = validateSplitPayment(req.body?.split_payment, actualPayReceived, payCurrency);
-          if (!splitCheck.valid) {
-            const splitErr = new Error(splitCheck.error || "Desglose de pago Mixto inválido.");
-            (splitErr as any).statusCode = 400;
-            throw splitErr;
-          }
-          const { cashAmount: splitCash, qrAmount: splitQr } = splitCheck;
-          const currSym = payCurrency === 'USD' ? '$' : 'Bs.';
-          if (splitCash > 0) {
-            const resCash = db.prepare(`
-              INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-              VALUES (?, ?, 'ingreso_manual', ?, ?, 'Efectivo', 'pendiente', ?)
-            `).run(
-              currentActiveUserId,
-              record.sale_id,
-              splitCash,
-              payCurrency,
-              notes ? `${notes} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})` : `Abono CxC Venta #${record.sale_id} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})`
-            );
-            movIds.push(resCash.lastInsertRowid);
-          }
-          if (splitQr > 0) {
-            const resQr = db.prepare(`
-              INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-              VALUES (?, ?, 'ingreso_manual', ?, ?, 'Transferencia', 'pendiente', ?)
-            `).run(
-              currentActiveUserId,
-              record.sale_id,
-              splitQr,
-              payCurrency,
-              notes ? `${notes} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})` : `Abono CxC Venta #${record.sale_id} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})`
-            );
-            movIds.push(resQr.lastInsertRowid);
-          }
-        } else {
-          const movResult = db.prepare(`
-            INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-            VALUES (?, ?, 'ingreso_manual', ?, ?, ?, 'pendiente', ?)
-          `).run(
-            currentActiveUserId,
-            record.sale_id,
-            actualPayReceived,
-            payCurrency,
-            payment_method || 'Efectivo',
-            notes || `Abono a Cuenta por Cobrar de Venta #${record.sale_id} (${actualPayReceived} ${payCurrency})`
-          );
-          movIds.push(movResult.lastInsertRowid);
-        }
-
-        // Update seller's cash account balance (always in BOB)
-        db.prepare(`
-          UPDATE cash_accounts
-          SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
-          WHERE seller_id = ?
-        `).run(amountInBs, currentActiveUserId);
-
-        const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(currentActiveUserId) as any;
-
-        const responsePayload = {
-          success: true,
-          actualPayment: actualPayReceived,
-          actualDebtReduction,
-          debtReduction: actualDebtReduction,
-          debtCurrency: saleCurrency,
-          paymentCurrency: payCurrency,
-          exchangeRate: payRate,
-          newRemainingAmount,
-          newStatus
-        };
-
-        if (effectiveClientOpId) {
-          try {
             db.prepare(`
-              INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-              VALUES (?, 'payment', ?, ?, 'completed', ?)
-            `).run(effectiveClientOpId, arPayHash, JSON.stringify(responsePayload), getBoliviaISOString());
-          } catch (_) {}
-        }
+              UPDATE accounts_receivable
+              SET paid_amount = ?, remaining_amount = ?, status = ?
+              WHERE id = ?
+            `).run(newPaidAmount, newRemainingAmount, newStatus, id);
 
-        return { 
-          paymentId: result.lastInsertRowid, 
-          activeUserId: currentActiveUserId, 
-          accId: accRow?.id, 
-          movId: movIds[0] || null,
-          movIds,
-          ...responsePayload,
-          isDuplicate: false
-        };
-      })();
+            const currentActiveUserId = Number(req.headers['x-user-id']) || Number(user_id) || 1;
+            const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(currentActiveUserId) as any;
+            const sName = sellerRow?.username || 'Cajero';
 
-      if ((txPay as any).isDuplicate) {
-        return res.json(txPay);
-      }
+            db.prepare(`
+              INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
+              VALUES (?, ?, 0.0)
+            `).run(currentActiveUserId, sName);
 
-      const { paymentId, accId, movId, movIds, actualPayment: resPayment, newRemainingAmount: resRemaining, newStatus: resStatus } = txPay as any;
+            const movIds: any[] = [];
+            if (payment_method === 'Mixto') {
+              const splitCheck = validateSplitPayment(req.body?.split_payment, actualPayReceived, payCurrency);
+              if (!splitCheck.valid) {
+                const splitErr = new Error(splitCheck.error || "Desglose de pago Mixto inválido.");
+                (splitErr as any).statusCode = 400;
+                throw splitErr;
+              }
+              const { cashAmount: splitCash, qrAmount: splitQr } = splitCheck;
+              const currSym = payCurrency === 'USD' ? '$' : 'Bs.';
+              if (splitCash > 0) {
+                const resCash = db.prepare(`
+                  INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                  VALUES (?, ?, 'ingreso_manual', ?, ?, 'Efectivo', 'pendiente', ?)
+                `).run(
+                  currentActiveUserId,
+                  record.sale_id,
+                  splitCash,
+                  payCurrency,
+                  notes ? `${notes} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})` : `Abono CxC Venta #${record.sale_id} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})`
+                );
+                movIds.push(resCash.lastInsertRowid);
+              }
+              if (splitQr > 0) {
+                const resQr = db.prepare(`
+                  INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                  VALUES (?, ?, 'ingreso_manual', ?, ?, 'Transferencia', 'pendiente', ?)
+                `).run(
+                  currentActiveUserId,
+                  record.sale_id,
+                  splitQr,
+                  payCurrency,
+                  notes ? `${notes} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})` : `Abono CxC Venta #${record.sale_id} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})`
+                );
+                movIds.push(resQr.lastInsertRowid);
+              }
+            } else {
+              const movResult = db.prepare(`
+                INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                VALUES (?, ?, 'ingreso_manual', ?, ?, ?, 'pendiente', ?)
+              `).run(
+                currentActiveUserId,
+                record.sale_id,
+                actualPayReceived,
+                payCurrency,
+                payment_method || 'Efectivo',
+                notes || `Abono a Cuenta por Cobrar de Venta #${record.sale_id} (${actualPayReceived} ${payCurrency})`
+              );
+              movIds.push(movResult.lastInsertRowid);
+            }
 
-      syncAfterWrite({
-        accounts_receivable: [id],
-        credit_payments: [paymentId],
-        cash_accounts: accId ? [accId] : [],
-        cash_movements: Array.isArray(movIds) && movIds.length > 0 ? movIds : (movId ? [movId] : [])
+            db.prepare(`
+              UPDATE cash_accounts
+              SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
+              WHERE seller_id = ?
+            `).run(amountInBs, currentActiveUserId);
+
+            const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(currentActiveUserId) as any;
+
+            const responsePayload = {
+              success: true,
+              actualPayment: actualPayReceived,
+              actualDebtReduction,
+              debtReduction: actualDebtReduction,
+              debtCurrency: saleCurrency,
+              paymentCurrency: payCurrency,
+              exchangeRate: payRate,
+              newRemainingAmount,
+              newStatus
+            };
+
+            if (effectiveClientOpId) {
+              try {
+                db.prepare(`
+                  INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                  VALUES (?, 'payment', ?, ?, 'completed', ?)
+                `).run(effectiveClientOpId, arPayHash, JSON.stringify(responsePayload), getBoliviaISOString());
+              } catch (_) {}
+            }
+
+            return {
+              paymentId: result.lastInsertRowid,
+              activeUserId: currentActiveUserId,
+              accId: accRow?.id,
+              movId: movIds[0] || null,
+              movIds,
+              ...responsePayload,
+              isDuplicate: false
+            };
+          })();
+
+          if ((txPay as any).isDuplicate) {
+            return {
+              isDuplicate: true,
+              response: txPay,
+              syncMap: {},
+            };
+          }
+
+          const { paymentId, accId, movId, movIds, actualPayment: resPayment, newRemainingAmount: resRemaining, newStatus: resStatus } = txPay as any;
+
+          return {
+            response: {
+              success: true,
+              actualPayment: resPayment ?? actualPayReceived,
+              actualDebtReduction,
+              debtReduction: actualDebtReduction,
+              debtCurrency: saleCurrency,
+              paymentCurrency: payCurrency,
+              exchangeRate: payRate,
+              newRemainingAmount: resRemaining ?? newRemainingAmount,
+              newStatus: resStatus ?? newStatus,
+            },
+            syncMap: {
+              accounts_receivable: [id],
+              credit_payments: [paymentId],
+              cash_accounts: accId ? [accId] : [],
+              cash_movements: Array.isArray(movIds) && movIds.length > 0 ? movIds : (movId ? [movId] : []),
+            },
+          };
+        },
       });
 
-      const finalStatus = resStatus ?? newStatus;
-      const finalRemaining = resRemaining ?? newRemainingAmount;
-      const finalPayment = resPayment ?? actualPayReceived;
+      if (atomicRes.isDuplicate) {
+        return res.json(atomicRes.response);
+      }
+
+      const finalStatus = atomicRes.response.newStatus ?? newStatus;
+      const finalRemaining = atomicRes.response.newRemainingAmount ?? newRemainingAmount;
+      const finalPayment = atomicRes.response.actualPayment ?? actualPayReceived;
       const arClientRow = record.client_id ? (db.prepare('SELECT name FROM clients WHERE id = ?').get(record.client_id) as any) : null;
       const remBob = saleCurrency === 'USD' ? Number((finalRemaining * payRate).toFixed(2)) : Number(finalRemaining);
 
@@ -9096,20 +9331,13 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         remainingAmountBob: remBob
       }).catch(() => {});
 
-      res.json({ 
-        success: true, 
-        actualPayment: finalPayment, 
-        actualDebtReduction,
-        debtReduction: actualDebtReduction,
-        debtCurrency: saleCurrency,
-        paymentCurrency: payCurrency,
-        exchangeRate: payRate,
-        newRemainingAmount: finalRemaining, 
-        newStatus: finalStatus 
-      });
+      res.json(atomicRes.response);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación de abono ya fue utilizada con parámetros diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       res.status(500).json({ error: e.message });
     }
@@ -9308,60 +9536,72 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
       
-      const { pendingSaleId, itemIds } = db.transaction(() => {
-        ensureSafeAutoincrementSequence(db, ['pending_sales', 'pending_sale_items', 'pending_sale_payments']);
-        const result = db.prepare(`
-          INSERT INTO pending_sales (client_name, destination, client_phone, transport_company, total, discount, exchange_rate, currency, status, paid_amount, order_type, valid_until, reserve_stock, notes)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pendiente', ?, ?, ?, ?, ?)
-        `).run(
-          String(client_name).trim(),
-          effectiveDestination,
-          client_phone || null,
-          transport_company || null,
-          safeTotal,
-          safeDiscount,
-          currentRate,
-          safeCurrency,
-          safePaid,
-          normalizedOrderType,
-          valid_until || null,
-          shouldReserveStock,
-          notes ? String(notes).trim() : null
-        );
-        const pendingSaleId = result.lastInsertRowid;
-        const itemIds: any[] = [];
-        
-        const insertItem = db.prepare(`
-          INSERT INTO pending_sale_items (pending_sale_id, product_id, quantity, price)
-          VALUES (?, ?, ?, ?)
-        `);
-        
-        for (const item of items) {
-          const safeQty = Number(item.quantity);
-          const safePrice = Math.max(0, Number(item.price || 0));
-          const iRes = insertItem.run(pendingSaleId, item.product_id, safeQty, safePrice);
-          itemIds.push(iRes.lastInsertRowid);
-        }
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOpId,
+        executeLocal: () => {
+          const { pendingSaleId, itemIds } = db.transaction(() => {
+            ensureSafeAutoincrementSequence(db, ['pending_sales', 'pending_sale_items', 'pending_sale_payments']);
+            const result = db.prepare(`
+              INSERT INTO pending_sales (client_name, destination, client_phone, transport_company, total, discount, exchange_rate, currency, status, paid_amount, order_type, valid_until, reserve_stock, notes)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pendiente', ?, ?, ?, ?, ?)
+            `).run(
+              String(client_name).trim(),
+              effectiveDestination,
+              client_phone || null,
+              transport_company || null,
+              safeTotal,
+              safeDiscount,
+              currentRate,
+              safeCurrency,
+              safePaid,
+              normalizedOrderType,
+              valid_until || null,
+              shouldReserveStock,
+              notes ? String(notes).trim() : null
+            );
+            const pendingSaleId = Number(result.lastInsertRowid);
+            const itemIds: number[] = [];
 
-        if (clientOpId) {
-          const respBody = JSON.stringify({ success: true, pendingSaleId, itemIds });
-          db.prepare(`
-            INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'pending_sale', ?, ?, 'completed', ?)
-          `).run(clientOpId, pendingHash, respBody, getBoliviaISOString());
-        }
+            const insertItem = db.prepare(`
+              INSERT INTO pending_sale_items (pending_sale_id, product_id, quantity, price)
+              VALUES (?, ?, ?, ?)
+            `);
 
-        return { pendingSaleId, itemIds };
-      })();
-      
-      // P02: Sync both pending_sales and pending_sale_items
-      syncAfterWrite({
-        pending_sales: [pendingSaleId],
-        pending_sale_items: itemIds
+            for (const item of items) {
+              const safeQty = Number(item.quantity);
+              const safePrice = Math.max(0, Number(item.price || 0));
+              const iRes = insertItem.run(pendingSaleId, item.product_id, safeQty, safePrice);
+              itemIds.push(Number(iRes.lastInsertRowid));
+            }
+
+            if (clientOpId) {
+              const respBody = JSON.stringify({ success: true, pendingSaleId, itemIds });
+              db.prepare(`
+                INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'pending_sale', ?, ?, 'completed', ?)
+              `).run(clientOpId, pendingHash, respBody, getBoliviaISOString());
+            }
+
+            return { pendingSaleId, itemIds };
+          })();
+
+          return {
+            response: { success: true, pendingSaleId, itemIds },
+            syncMap: {
+              pending_sales: [pendingSaleId],
+              pending_sale_items: itemIds,
+            },
+            afterCommit: () => {
+              if (shouldReserveStock === 1) {
+                incrementInventoryVersion();
+              }
+            },
+          };
+        },
       });
-      if (shouldReserveStock === 1) {
-        incrementInventoryVersion();
-      }
+
+      const { pendingSaleId } = atomicRes.response;
 
       if (safePaid > 0) {
         const remOrder = Math.max(0, Number((safeTotal - safePaid).toFixed(2)));
@@ -9379,14 +9619,17 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           remainingAmountBob: remOrderBob
         }).catch(() => {});
       }
-      
-      res.json({ success: true, pendingSaleId, itemIds });
+
+      res.json(atomicRes.response);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
 
-  app.put("/api/pending-sales/:id", (req, res) => {
+  app.put("/api/pending-sales/:id", async (req, res) => {
     const { id } = req.params;
     const {
       client_name,
@@ -9506,65 +9749,86 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
 
-      const oldItems = db.prepare('SELECT id FROM pending_sale_items WHERE pending_sale_id = ?').all(id) as any[];
-      const itemIds: any[] = [];
-      db.transaction(() => {
-        db.prepare(`
-          UPDATE pending_sales
-          SET client_name = ?, destination = ?, client_phone = ?, transport_company = ?, total = ?, discount = ?, order_type = ?, valid_until = ?, reserve_stock = ?, notes = ?
-          WHERE id = ?
-        `).run(
-          String(client_name).trim(),
-          effectiveDestination,
-          client_phone || null,
-          transport_company || null,
-          safeTotal,
-          safeDiscount,
-          normalizedOrderType,
-          valid_until !== undefined ? (valid_until || null) : existing.valid_until,
-          shouldReserveStock,
-          notes !== undefined ? (notes ? String(notes).trim() : null) : existing.notes,
-          id
-        );
-        
-        db.prepare(`DELETE FROM pending_sale_items WHERE pending_sale_id = ?`).run(id);
-        
-        const insertItem = db.prepare(`
-          INSERT INTO pending_sale_items (pending_sale_id, product_id, quantity, price)
-          VALUES (?, ?, ?, ?)
-        `);
-        for (const item of items) {
-          const safeQty = Number(item.quantity);
-          const safePrice = Math.max(0, Number(item.price || 0));
-          const iRes = insertItem.run(id, item.product_id, safeQty, safePrice);
-          itemIds.push(iRes.lastInsertRowid);
-        }
-      })();
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: {
+          pendingSales: [Number(id)],
+          pendingSaleItemsByOrder: [Number(id)],
+        },
+        executeLocal: () => {
+          const itemIds: any[] = [];
+          const removedIds: string[] = [];
 
-      // Clean up replaced pending_sale_items in Firestore so removed lines do not resurrect
-      try {
-        const newIdsSet = new Set(itemIds.map(x => String(x)));
-        for (const oldIt of oldItems) {
-          if (!newIdsSet.has(String(oldIt.id))) {
-            recordDeletion('pending_sale_items', oldIt.id);
-            deleteFromFirestore('pending_sale_items', oldIt.id).catch(() => {});
-          }
-        }
-      } catch (_) {}
-      
-      syncAfterWrite({
-        pending_sales: [id],
-        pending_sale_items: itemIds
+          db.transaction(() => {
+            const oldItems = db.prepare('SELECT id FROM pending_sale_items WHERE pending_sale_id = ?').all(id) as any[];
+
+            db.prepare(`
+              UPDATE pending_sales
+              SET client_name = ?, destination = ?, client_phone = ?, transport_company = ?, total = ?, discount = ?, order_type = ?, valid_until = ?, reserve_stock = ?, notes = ?
+              WHERE id = ?
+            `).run(
+              String(client_name).trim(),
+              effectiveDestination,
+              client_phone || null,
+              transport_company || null,
+              safeTotal,
+              safeDiscount,
+              normalizedOrderType,
+              valid_until !== undefined ? (valid_until || null) : existing.valid_until,
+              shouldReserveStock,
+              notes !== undefined ? (notes ? String(notes).trim() : null) : existing.notes,
+              id
+            );
+
+            db.prepare(`DELETE FROM pending_sale_items WHERE pending_sale_id = ?`).run(id);
+
+            const insertItem = db.prepare(`
+              INSERT INTO pending_sale_items (pending_sale_id, product_id, quantity, price)
+              VALUES (?, ?, ?, ?)
+            `);
+            for (const item of items) {
+              const safeQty = Number(item.quantity);
+              const safePrice = Math.max(0, Number(item.price || 0));
+              const iRes = insertItem.run(id, item.product_id, safeQty, safePrice);
+              itemIds.push(iRes.lastInsertRowid);
+            }
+
+            const newIdsSet = new Set(itemIds.map((x) => String(x)));
+            for (const oldIt of oldItems) {
+              const sid = String(oldIt.id);
+              if (!newIdsSet.has(sid)) {
+                recordDeletion('pending_sale_items', oldIt.id);
+                removedIds.push(sid);
+              }
+            }
+          })();
+
+          return {
+            response: { success: true, itemIds },
+            syncMap: {
+              pending_sales: [id],
+              pending_sale_items: itemIds,
+            },
+            deleteMap: removedIds.length > 0 ? { pending_sale_items: removedIds } : undefined,
+            deletedRecordsRollback: removedIds.map((rid) => ({ table_name: 'pending_sale_items', record_id: rid })),
+            afterCommit: () => {
+              incrementInventoryVersion();
+            },
+          };
+        },
       });
-      incrementInventoryVersion();
-      res.json({ success: true, itemIds });
+
+      res.json(atomicRes.response);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
 
   // 1-Click Toggle Stock Reservation for Pending Sale / Quote
-  app.post("/api/pending-sales/:id/toggle-reserve", (req, res) => {
+  app.post("/api/pending-sales/:id/toggle-reserve", async (req, res) => {
     const { id } = req.params;
     const { reserve_stock, order_type } = req.body;
     const verifiedUser = (req as any).verifiedUser;
@@ -9607,16 +9871,30 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
 
-      db.prepare('UPDATE pending_sales SET reserve_stock = ?, order_type = ? WHERE id = ?').run(targetReserve, targetOrderType, id);
-      syncAfterWrite({ pending_sales: [id] });
-      incrementInventoryVersion();
-      res.json({ success: true, reserve_stock: targetReserve, order_type: targetOrderType });
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { pendingSales: [Number(id)] },
+        executeLocal: () => {
+          db.prepare('UPDATE pending_sales SET reserve_stock = ?, order_type = ? WHERE id = ?').run(targetReserve, targetOrderType, id);
+          return {
+            response: { success: true, reserve_stock: targetReserve, order_type: targetOrderType },
+            syncMap: { pending_sales: [id] },
+            afterCommit: () => {
+              incrementInventoryVersion();
+            },
+          };
+        },
+      });
+      res.json(atomicRes.response);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
 
-  app.delete("/api/pending-sales/:id", (req, res) => {
+  app.delete("/api/pending-sales/:id", async (req, res) => {
     const { id } = req.params;
     const verifiedUser = (req as any).verifiedUser;
     if (!verifiedUser) {
@@ -9639,32 +9917,58 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(400).json({ error: `El pedido pendiente #${id} ya fue ${existing.status} y no puede ser eliminado.` });
       }
 
-      const existingItems = db.prepare(`SELECT id FROM pending_sale_items WHERE pending_sale_id = ?`).all(id) as any[];
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: {
+          pendingSales: [Number(id)],
+          pendingSaleItemsByOrder: [Number(id)],
+        },
+        executeLocal: () => {
+          const existingItemIds: string[] = [];
+          const rollbackTombstones: Array<{ table_name: string; record_id: string }> = [
+            { table_name: 'pending_sales', record_id: String(id) },
+          ];
 
-      db.transaction(() => {
-        db.prepare(`DELETE FROM pending_sale_items WHERE pending_sale_id = ?`).run(id);
-        db.prepare(`DELETE FROM pending_sales WHERE id = ?`).run(id);
-      })();
+          db.transaction(() => {
+            const existingItems = db.prepare(`SELECT id FROM pending_sale_items WHERE pending_sale_id = ?`).all(id) as any[];
+            db.prepare(`DELETE FROM pending_sale_items WHERE pending_sale_id = ?`).run(id);
+            db.prepare(`DELETE FROM pending_sales WHERE id = ?`).run(id);
 
-      // S02: Record tombstones and propagate deletion to Firestore
-      try {
-        recordDeletion('pending_sales', id);
-        deleteFromFirestore('pending_sales', id).catch(() => {});
-        for (const item of existingItems) {
-          recordDeletion('pending_sale_items', item.id);
-          deleteFromFirestore('pending_sale_items', item.id).catch(() => {});
-        }
-      } catch (_) {}
+            recordDeletion('pending_sales', id);
+            for (const item of existingItems) {
+              const sid = String(item.id);
+              existingItemIds.push(sid);
+              recordDeletion('pending_sale_items', item.id);
+              rollbackTombstones.push({ table_name: 'pending_sale_items', record_id: sid });
+            }
+          })();
 
-      syncAfterWrite(['pending_sales', 'pending_sale_items']);
-      incrementInventoryVersion();
-      res.json({ success: true });
+          const deleteMap: Record<string, (string | number)[]> = { pending_sales: [String(id)] };
+          if (existingItemIds.length > 0) {
+            deleteMap.pending_sale_items = existingItemIds;
+          }
+
+          return {
+            response: { success: true },
+            syncMap: {},
+            deleteMap,
+            deletedRecordsRollback: rollbackTombstones,
+            afterCommit: () => {
+              incrementInventoryVersion();
+            },
+          };
+        },
+      });
+      res.json(atomicRes.response);
     } catch (e: any) {
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
+      }
       res.status(500).json({ error: e.message });
     }
   });
 
-  app.post("/api/pending-sales/:id/pay", (req, res) => {
+  app.post("/api/pending-sales/:id/pay", async (req, res) => {
     const { id } = req.params;
     const { amount, payment_method, user_id, notes } = req.body;
     const clientOpId = req.body.clientOperationId || req.body.client_operation_id || null;
@@ -9745,41 +10049,64 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const newPaidAmount = Math.min(totalAmount, Math.round((paidAmount + actualAccepted) * 100) / 100);
       const newRemainingAmount = Math.max(0, Math.round((totalAmount - newPaidAmount) * 100) / 100);
       
-      const txPendingPay = db.transaction(() => {
-        if (effectiveClientOpId) {
-          const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
-          if (existingOp && existingOp.response_body) {
-            if (existingOp.payload_hash && existingOp.payload_hash !== pendingPayHash) {
-              const conflictErr = new Error("CONFLICT_409");
-              (conflictErr as any).statusCode = 409;
-              throw conflictErr;
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: effectiveClientOpId,
+        watchSnapshots: { pendingSales: [Number(id)] },
+        executeLocal: () => {
+          const txPendingPay = db.transaction(() => {
+            if (effectiveClientOpId) {
+              const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(effectiveClientOpId) as any;
+              if (existingOp && existingOp.response_body) {
+                if (existingOp.payload_hash && existingOp.payload_hash !== pendingPayHash) {
+                  const conflictErr = new Error("CONFLICT_409");
+                  (conflictErr as any).statusCode = 409;
+                  throw conflictErr;
+                }
+                return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
+              }
             }
-            return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
+            ensureSafeAutoincrementSequence(db, ['pending_sale_payments']);
+
+            db.prepare(`UPDATE pending_sales SET paid_amount = ? WHERE id = ?`).run(newPaidAmount, id);
+            const payRes = db.prepare(`
+              INSERT INTO pending_sale_payments (pending_sale_id, amount, payment_method, user_id, notes)
+              VALUES (?, ?, ?, ?, ?)
+            `).run(id, actualAccepted, payment_method || 'Efectivo', effectiveOperatorId, notes || 'Abono registrado');
+
+            const resBody = { success: true, actualPayment: actualAccepted, newPaidAmount, newRemainingAmount };
+            if (effectiveClientOpId) {
+              db.prepare(`
+                INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'pending_payment', ?, ?, 'completed', ?)
+              `).run(effectiveClientOpId, pendingPayHash, JSON.stringify(resBody), getBoliviaISOString());
+            }
+            return { ...resBody, paymentId: payRes.lastInsertRowid, isDuplicate: false };
+          })();
+
+          if ((txPendingPay as any).isDuplicate) {
+            return {
+              isDuplicate: true,
+              response: txPendingPay,
+              syncMap: {},
+            };
           }
-        }
-        ensureSafeAutoincrementSequence(db, ['pending_sale_payments']);
 
-        db.prepare(`UPDATE pending_sales SET paid_amount = ? WHERE id = ?`).run(newPaidAmount, id);
-        db.prepare(`
-          INSERT INTO pending_sale_payments (pending_sale_id, amount, payment_method, user_id, notes)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(id, actualAccepted, payment_method || 'Efectivo', effectiveOperatorId, notes || 'Abono registrado');
+          const { paymentId, isDuplicate: _dup, ...responsePayload } = txPendingPay as any;
 
-        const resBody = { success: true, actualPayment: actualAccepted, newPaidAmount, newRemainingAmount };
-        if (effectiveClientOpId) {
-          db.prepare(`
-            INSERT INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'pending_payment', ?, ?, 'completed', ?)
-          `).run(effectiveClientOpId, pendingPayHash, JSON.stringify(resBody), getBoliviaISOString());
-        }
-        return { ...resBody, isDuplicate: false };
-      })();
+          return {
+            response: responsePayload,
+            syncMap: {
+              pending_sales: [id],
+              pending_sale_payments: paymentId ? [paymentId] : [],
+            },
+          };
+        },
+      });
 
-      if ((txPendingPay as any).isDuplicate) {
-        return res.status(200).json(txPendingPay);
+      if (atomicRes.isDuplicate) {
+        return res.status(200).json(atomicRes.response);
       }
-      
-      syncAfterWrite(['pending_sales', 'pending_sale_payments']);
 
       const saleRate = Number(sale.exchange_rate || 6.96) > 0 ? Number(sale.exchange_rate || 6.96) : 6.96;
       const saleCurr = sale.currency || 'BOB';
@@ -9798,10 +10125,13 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         remainingAmountBob: remOrderBob
       }).catch(() => {});
 
-      res.json({ success: true, actualPayment: actualAccepted, newPaidAmount, newRemainingAmount });
+      res.json(atomicRes.response);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación ya fue utilizada con parámetros distintos.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       res.status(500).json({ error: e.message });
     }
@@ -9950,21 +10280,32 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
       
-      const saleInsert = db.prepare('INSERT INTO sales (total, discount, payment_method, user_id, client_id, exchange_rate, currency, cierre_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)');
-      const itemInsert = db.prepare('INSERT INTO sale_items (sale_id, product_id, quantity, price, cost, product_name_snapshot, product_sku_snapshot, subtotal_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-      const stockUpdate = db.prepare('UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?');
-      
-      let finalSaleId: any = null;
-      const itemIds: any[] = [];
-      const productIds: any[] = [];
-      const inventoryAuditLogIds: any[] = [];
-      let arId: any = null;
-      let cpId: any = null;
-      let cashMovId: any = null;
-      let cashAccId: any = null;
-      const auditPayloads: any[] = [];
-      
-      const finalizeTrx = db.transaction(() => {
+      const auditUser = (req as any).auditUser || {};
+      const atomicRes = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOpId,
+        watchSnapshots: {
+          pendingSales: [Number(id)],
+          products: Array.from(demandByProduct.keys()),
+          clients: client_id ? [Number(client_id)] : [],
+          cashAccounts: 'all',
+        },
+        executeLocal: () => {
+          const saleInsert = db.prepare('INSERT INTO sales (total, discount, payment_method, user_id, client_id, exchange_rate, currency, cierre_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)');
+          const itemInsert = db.prepare('INSERT INTO sale_items (sale_id, product_id, quantity, price, cost, product_name_snapshot, product_sku_snapshot, subtotal_minor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+          const stockUpdate = db.prepare('UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?');
+
+          let finalSaleId: any = null;
+          const itemIds: any[] = [];
+          const productIds: any[] = [];
+          const inventoryAuditLogIds: any[] = [];
+          let arId: any = null;
+          const cpIds: any[] = [];
+          const cashMovIds: any[] = [];
+          let cashAccId: any = null;
+          const auditPayloads: any[] = [];
+
+          const finalizeTrx = db.transaction(() => {
         if (clientOpId) {
           const existingOp = db.prepare('SELECT payload_hash, response_body FROM processed_operations WHERE client_operation_id = ?').get(clientOpId) as any;
           if (existingOp && existingOp.response_body) {
@@ -10125,26 +10466,24 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           `).run(finalSaleId, client_id || 1, safeTotal, totalAbonoValue, debtValue, statusVal, due_date || null);
           arId = arResult.lastInsertRowid;
           
-          // Copy any payments already made on the pending sale
           const pendingPayments = db.prepare(`SELECT * FROM pending_sale_payments WHERE pending_sale_id = ?`).all(id) as any[];
           for (const p of pendingPayments) {
-            db.prepare(`
+            const copyCp = db.prepare(`
               INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, registered_at, notes)
               VALUES (?, ?, ?, ?, ?, ?)
             `).run(arId, p.amount, p.payment_method, p.user_id, p.registered_at, p.notes || 'Abono previo transferido');
+            if (copyCp.lastInsertRowid) cpIds.push(copyCp.lastInsertRowid);
           }
-          
+
           if (safeInitialAbono > 0) {
             const cpResult = db.prepare(`
               INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, notes)
               VALUES (?, ?, ?, ?, ?)
             `).run(arId, safeInitialAbono, 'Efectivo', effectiveOperatorId, 'Abono final al liquidar / finalizar la venta');
-            cpId = cpResult.lastInsertRowid;
+            if (cpResult.lastInsertRowid) cpIds.push(cpResult.lastInsertRowid);
             cashReceivedNow = safeInitialAbono;
           }
         } else {
-          // Cash or other immediate payment:
-          // The remaining balance after prior abonos is received now
           cashReceivedNow = Math.max(0, safeTotal - accumulatedAbonos);
         }
 
@@ -10164,21 +10503,21 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
                 INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
                 VALUES (?, ?, 'venta', ?, ?, 'Efectivo', 'pendiente', ?)
               `).run(activeUserId, finalSaleId, splitCash, safeCurrency, `Liquidación pedido #${id} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})`);
-              cashMovId = movResCash.lastInsertRowid;
+              if (movResCash.lastInsertRowid) cashMovIds.push(movResCash.lastInsertRowid);
             }
             if (splitQr > 0) {
               const movResQr = db.prepare(`
                 INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
                 VALUES (?, ?, 'venta', ?, ?, 'Transferencia', 'pendiente', ?)
               `).run(activeUserId, finalSaleId, splitQr, safeCurrency, `Liquidación pedido #${id} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})`);
-              if (!cashMovId) cashMovId = movResQr.lastInsertRowid;
+              if (movResQr.lastInsertRowid) cashMovIds.push(movResQr.lastInsertRowid);
             }
           } else {
             const movRes = db.prepare(`
               INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
               VALUES (?, ?, 'venta', ?, ?, ?, 'pendiente', ?)
             `).run(activeUserId, finalSaleId, cashReceivedNow, safeCurrency, payment_method || 'Efectivo', `Liquidación de pedido pendiente #${id}`);
-            cashMovId = movRes.lastInsertRowid;
+            if (movRes.lastInsertRowid) cashMovIds.push(movRes.lastInsertRowid);
           }
 
           db.prepare(`
@@ -10201,86 +10540,90 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           } catch (_) {}
         }
 
-        return { success: true, saleId: finalSaleId, isDuplicate: false };
+            return { success: true, saleId: finalSaleId, isDuplicate: false };
+          });
+
+          const txResult = finalizeTrx() as any;
+          if (txResult && txResult.isDuplicate) {
+            return {
+              isDuplicate: true,
+              response: txResult,
+              syncMap: {},
+            };
+          }
+
+          const sysAuditLogs: any[] = [
+            ...auditPayloads.map((payload) => ({
+              ...payload,
+              userId: auditUser.userId || payload.userId,
+              userName: auditUser.userName || payload.userName,
+              userRole: auditUser.userRole || payload.userRole,
+            })),
+            {
+              eventType: 'finalizacion_pedido',
+              category: 'ventas',
+              module: 'ventas',
+              action: 'Finalización de Pedido Pendiente',
+              severity: 'info',
+              entityType: 'venta',
+              entityId: finalSaleId,
+              entityName: `Ticket Venta #${finalSaleId} (de Pedido #${id})`,
+              userId: auditUser.userId || effectiveOperatorId,
+              userName: auditUser.userName || verifiedUser?.username || 'Cajero',
+              userRole: auditUser.userRole || verifiedUser?.role || 'cajero',
+              priceAfter: safeTotal,
+              reason: `Pedido pendiente #${id} finalizado y convertido en venta en mostrador`,
+              relatedTicket: `Venta #${finalSaleId}`,
+              status: 'success'
+            }
+          ];
+
+          const syncMap: Record<string, any[]> = {
+            sales: [finalSaleId],
+            sale_items: itemIds,
+            products: productIds,
+            pending_sales: [id],
+            inventory_audit_logs: inventoryAuditLogIds
+          };
+          if (client_id) {
+            syncMap.clients = [client_id];
+          }
+          if (arId) {
+            syncMap.accounts_receivable = [arId];
+          }
+          if (cpIds.length > 0) {
+            syncMap.credit_payments = cpIds;
+          }
+          if (cashMovIds.length > 0) {
+            syncMap.cash_movements = cashMovIds;
+          }
+          if (cashAccId) {
+            syncMap.cash_accounts = [cashAccId];
+          }
+
+          return {
+            response: { success: true, saleId: finalSaleId },
+            syncMap,
+            sysAuditLogs,
+            afterCommit: () => {
+              for (const productId of productIds) {
+                checkAndNotifyLowStock(productId);
+              }
+              incrementInventoryVersion();
+            },
+          };
+        },
       });
 
-      const txResult = finalizeTrx() as any;
-      if (txResult && txResult.isDuplicate) {
-        return res.json(txResult);
+      if (atomicRes.isDuplicate) {
+        return res.json(atomicRes.response);
       }
 
-      const auditUser = (req as any).auditUser || {};
-
-      // Write advanced audit logs for each finalized product sold item
-      for (const payload of auditPayloads) {
-        try {
-          insertSystemAuditLog({
-            ...payload,
-            userId: auditUser.userId || payload.userId,
-            userName: auditUser.userName || payload.userName,
-            userRole: auditUser.userRole || payload.userRole
-          });
-        } catch (auditErr: any) {
-          console.warn("[Audit Error] Failed to write advanced finalize product audit:", auditErr.message);
-        }
-      }
-
-      // Write general finalization log
-      try {
-        insertSystemAuditLog({
-          eventType: 'finalizacion_pedido',
-          category: 'ventas',
-          module: 'ventas',
-          action: 'Finalización de Pedido Pendiente',
-          severity: 'info',
-          entityType: 'venta',
-          entityId: finalSaleId,
-          entityName: `Ticket Venta #${finalSaleId} (de Pedido #${id})`,
-          userId: auditUser.userId || effectiveOperatorId,
-          userName: auditUser.userName || verifiedUser?.username || 'Cajero',
-          userRole: auditUser.userRole || verifiedUser?.role || 'cajero',
-          priceAfter: safeTotal,
-          reason: `Pedido pendiente #${id} finalizado y convertido en venta en mostrador`,
-          relatedTicket: `Venta #${finalSaleId}`,
-          status: 'success'
-        });
-      } catch (genAuditErr: any) {
-        console.warn("[Audit Error] Failed to write general finalize audit:", genAuditErr.message);
-      }
-
-      for (const productId of productIds) {
-        checkAndNotifyLowStock(productId);
-      }
-      
-      const syncMap: Record<string, any[]> = {
-        sales: [finalSaleId],
-        sale_items: itemIds,
-        products: productIds,
-        pending_sales: [id],
-        inventory_audit_logs: inventoryAuditLogIds
-      };
-      if (client_id) {
-        syncMap.clients = [client_id];
-      }
-      if (arId) {
-        syncMap.accounts_receivable = [arId];
-      }
-      if (cpId) {
-        syncMap.credit_payments = [cpId];
-      }
-      if (cashMovId) {
-        syncMap.cash_movements = [cashMovId];
-      }
-      if (cashAccId) {
-        syncMap.cash_accounts = [cashAccId];
-      }
-      
-      syncAfterWrite(syncMap);
-      incrementInventoryVersion();
+      const committedSaleId = atomicRes.response.saleId;
 
       notifyAdminsOfSaleEvent({
         eventType: 'pedido_liquidado',
-        referenceId: finalSaleId,
+        referenceId: committedSaleId,
         amount: safeTotal,
         currency: safeCurrency,
         exchangeRate: safeRate,
@@ -10291,10 +10634,13 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         clientName: sale.client_name || null
       }).catch(() => {});
 
-      res.json({ success: true, saleId: finalSaleId });
+      res.json(atomicRes.response);
     } catch (e: any) {
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación de finalización ya fue utilizada con parámetros diferentes.", client_operation_id: clientOpId });
+      }
+      if (e.statusCode === 503) {
+        return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
       if (e.statusCode === 400 || e.statusCode === 404) {
         return res.status(e.statusCode).json({ error: e.message });
@@ -10352,660 +10698,42 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   });
 
   // ==========================================
-  // OFFLINE CONTINGENCY SALES & ADMIN APPROVAL APIS
-  // Online-First Architecture with Quarantine Approval
+  // OFFLINE CONTINGENCY SALES — PERMANENTLY DISABLED (410 Gone)
+  // Strict 100% Online Architecture: zero queued/backdated/offline writes
   // ==========================================
+  const offlineDisabledPayload = {
+    error: "Modo offline deshabilitado permanentemente: operación 100% en línea requerida.",
+    code: "OFFLINE_MODE_DISABLED"
+  };
 
-  // 1. Neutralize legacy offline sale submissions from un-updated phones (100% Online Architecture)
   app.post("/api/offline-sales/submit", (req, res) => {
-    const safeId = req.body?.id || `offline_${Date.now()}`;
-    const safeOpId = req.body?.clientOperationId || req.body?.client_operation_id || safeId;
-    console.warn(`[100% Online Shield] Blocked legacy offline sale queue sync (${safeId} / ${safeOpId}) from outdated device cache.`);
-    return res.json({
-      success: true,
-      status: 'already_approved',
-      isDuplicate: true,
-      message: 'Modo offline deshabilitado: cola antigua descartada para proteger la base de datos principal.'
-    });
+    console.warn(`[100% Online Shield] Rejected /api/offline-sales/submit request (${req.body?.id || 'n/a'}).`);
+    return res.status(410).json(offlineDisabledPayload);
   });
 
   app.post("/api/offline-sales/submit-legacy-disabled", (req, res) => {
-    const safeId = req.body?.id || `offline_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-    const safeOpId = req.body?.clientOperationId || req.body?.client_operation_id || safeId;
-
-    try {
-      const {
-        user_id,
-        client_id,
-        client_name,
-        client_phone,
-        total,
-        discount,
-        payment_method,
-        initial_abono,
-        exchange_rate,
-        currency,
-        notes,
-        items
-      } = req.body || {};
-
-      // 1. Check if this sale was already approved or recorded in sales or processed_operations by client_operation_id (M03)
-      const existingSale = db.prepare('SELECT id FROM sales WHERE client_operation_id = ?').get(safeOpId) as any;
-      const existingProcessedOp = !existingSale
-        ? (db.prepare("SELECT response_body FROM processed_operations WHERE client_operation_id = ? AND operation_type = 'sale'").get(safeOpId) as any)
-        : null;
-      let resolvedOnlineSaleId: any = existingSale?.id;
-      if (!resolvedOnlineSaleId && existingProcessedOp?.response_body) {
-        try {
-          const parsedResp = JSON.parse(existingProcessedOp.response_body);
-          if (parsedResp?.saleId) resolvedOnlineSaleId = parsedResp.saleId;
-        } catch (_) {}
-      }
-      if (resolvedOnlineSaleId) {
-        try {
-          db.prepare(`
-            UPDATE offline_pending_sales
-            SET status = 'approved', resolved_sale_id = ?, approved_at = COALESCE(approved_at, ?)
-            WHERE (id = ? OR client_operation_id = ?) AND status = 'pending'
-          `).run(resolvedOnlineSaleId, getBoliviaISOString(), safeId, safeOpId);
-        } catch (_) {}
-        return res.json({
-          success: true,
-          status: 'already_approved',
-          saleId: resolvedOnlineSaleId,
-          isDuplicate: true,
-          message: 'Esta venta ya fue aprobada y registrada formalmente en línea.'
-        });
-      }
-
-      // 2. Check if already in offline_pending_sales
-      const existingPending = db.prepare('SELECT id, status, resolved_sale_id FROM offline_pending_sales WHERE id = ? OR client_operation_id = ?').get(safeId, safeOpId) as any;
-      if (existingPending) {
-        return res.json({
-          success: true,
-          status: existingPending.status === 'approved' ? 'already_approved' : 'already_queued',
-          id: existingPending.id,
-          saleId: existingPending.resolved_sale_id || undefined,
-          isDuplicate: true,
-          message: 'Venta ya se encuentra registrada en el servidor.'
-        });
-      }
-
-      if (!items || !Array.isArray(items) || items.length === 0) {
-        return res.status(400).json({ error: 'La venta offline no contiene artículos válidos.' });
-      }
-
-      // E15: Preserve the original cashier who created the offline sale even if synced after another user logs in
-      const verifiedUser = (req as any).verifiedUser;
-      const requestedUserId = Number(user_id || req.headers['x-user-id'] || 0);
-      const requestedUserRow = requestedUserId > 0
-        ? (db.prepare('SELECT id, username FROM users WHERE id = ?').get(requestedUserId) as any)
-        : null;
-      const effectiveUserId = requestedUserRow?.id
-        ? Number(requestedUserRow.id)
-        : (requestedUserId > 0 ? requestedUserId : Number(verifiedUser?.id || 1));
-      const userRow = requestedUserRow || (db.prepare('SELECT username FROM users WHERE id = ?').get(effectiveUserId) as any);
-      const userName = userRow?.username || req.body?.user_name || req.headers['x-user-username'] || verifiedUser?.username || 'Vendedor';
-
-      // Enrich items with current product metadata
-      const enrichedItems = items.map((it: any) => {
-        const prod = db.prepare('SELECT name, sku, price_cost, price_unit, price_bulk FROM products WHERE id = ?').get(it.product_id) as any;
-        return {
-          product_id: it.product_id,
-          product_name: it.product_name || prod?.name || `Producto #${it.product_id}`,
-          sku: it.sku || prod?.sku || '',
-          quantity: Number(it.quantity) || 1,
-          price: Number(it.price) || 0,
-          cost: prod?.price_cost || 0
-        };
-      });
-
-      const nowIso = getBoliviaISOString();
-      const itemsJson = JSON.stringify(enrichedItems);
-      const safeInitialAbono = Math.max(0, Number(initial_abono || req.body?.initialAbono || 0));
-
-      // T17: Persist initial_abono in offline_pending_sales so credit down payments enter cash drawer upon approval
-      db.prepare(`
-        INSERT INTO offline_pending_sales 
-        (id, client_operation_id, user_id, user_name, client_id, client_name, client_phone, total, discount, payment_method, initial_abono, exchange_rate, currency, notes, items_json, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-      `).run(
-        safeId,
-        safeOpId,
-        effectiveUserId,
-        userName,
-        client_id || null,
-        client_name || null,
-        client_phone || null,
-        Math.max(0, Number(total || 0)),
-        Math.max(0, Number(discount || 0)),
-        payment_method || 'Efectivo',
-        safeInitialAbono,
-        Number(exchange_rate || 6.96),
-        currency || 'BOB',
-        notes || null,
-        itemsJson,
-        nowIso
-      );
-
-      // Audit receipt
-      try {
-        insertSystemAuditLog({
-          eventType: 'venta_offline_recibida',
-          category: 'ventas',
-          module: 'offline_contingencia',
-          action: 'Recepción de Venta Offline (Pendiente)',
-          severity: 'info',
-          entityType: 'venta_offline',
-          entityId: safeId,
-          entityName: `Venta Offline ${safeId}`,
-          userId: user_id || 1,
-          userName: userName,
-          reason: `Venta offline recibida de ${userName}. Total: Bs. ${Number(total || 0).toFixed(2)}. Esperando autorización del Administrador.`,
-          status: 'pending'
-        });
-      } catch (err) {}
-
-      syncAfterWrite(['offline_pending_sales', 'system_audit_logs']);
-
-      res.json({
-        success: true,
-        status: 'queued',
-        id: safeId,
-        message: 'Venta offline recibida y registrada en la bandeja de autorización del administrador.'
-      });
-    } catch (e: any) {
-      if (e && (typeof e.message === 'string' && (e.message.includes('UNIQUE constraint failed') || e.message.includes('PRIMARY KEY')) || e.code === 'SQLITE_CONSTRAINT_UNIQUE')) {
-        const existing = db.prepare('SELECT id, status FROM offline_pending_sales WHERE client_operation_id = ? OR id = ?').get(safeOpId, safeId) as any;
-        return res.json({
-          success: true,
-          status: existing?.status === 'approved' ? 'already_approved' : 'already_queued',
-          id: existing?.id || safeId,
-          message: 'Venta ya registrada previamente (idempotencia confirmada).'
-        });
-      }
-      console.error('[Offline Sales Submit Error]:', e.message);
-      res.status(500).json({ error: e.message });
-    }
+    console.warn(`[100% Online Shield] Rejected /api/offline-sales/submit-legacy-disabled request.`);
+    return res.status(410).json(offlineDisabledPayload);
   });
 
-  // 2. Query pending offline sales count (for badges/HUD)
-  app.get("/api/offline-sales/count", (req, res) => {
-    try {
-      const row = db.prepare("SELECT COUNT(*) as count FROM offline_pending_sales WHERE status = 'pending'").get() as any;
-      res.json({ count: row?.count || 0 });
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
-    }
+  app.get("/api/offline-sales/count", (_req, res) => {
+    res.json({ count: 0 });
   });
 
-  // 3. Query pending offline sales list with live stock comparisons
   app.get("/api/offline-sales/pending", (req, res) => {
-    try {
-      const verifiedUser = (req as any).verifiedUser;
-      const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
-      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-      const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices;
-
-      let pendingRows: any[] = [];
-      if (isAdmin) {
-        pendingRows = db.prepare("SELECT * FROM offline_pending_sales WHERE status = 'pending' ORDER BY created_at DESC").all() as any[];
-      } else if (verifiedUser && verifiedUser.id) {
-        pendingRows = db.prepare("SELECT * FROM offline_pending_sales WHERE status = 'pending' AND user_id = ? ORDER BY created_at DESC").all(verifiedUser.id) as any[];
-      } else {
-        return res.status(401).json({ error: "Sesión requerida." });
-      }
-
-      const enrichedSales = pendingRows.map(row => {
-        let items: any[] = [];
-        try {
-          items = JSON.parse(row.items_json || '[]');
-        } catch {}
-
-        let allAvailable = true;
-        let totalDeficitCount = 0;
-
-        const evaluatedItems = items.map((item: any) => {
-          const prod = db.prepare('SELECT id, name, sku, stock, price_unit, price_bulk FROM products WHERE id = ?').get(item.product_id) as any;
-          const currentStock = prod ? prod.stock : 0;
-          const requestedQty = Number(item.quantity) || 1;
-          const hasSufficient = currentStock >= requestedQty;
-          const deficit = Math.max(0, requestedQty - currentStock);
-
-          if (!hasSufficient) {
-            allAvailable = false;
-            totalDeficitCount += deficit;
-          }
-
-          return {
-            ...item,
-            product_name: prod?.name || item.product_name || `Producto #${item.product_id}`,
-            sku: prod?.sku || item.sku || '',
-            current_stock: currentStock,
-            has_sufficient_stock: hasSufficient,
-            deficit: deficit,
-            cost: canViewCosts ? item.cost : null,
-            price_cost: canViewCosts ? item.cost : null
-          };
-        });
-
-        const sanitizedRow = { ...row };
-        if (!canViewCosts) {
-          sanitizedRow.items_json = JSON.stringify(evaluatedItems);
-        }
-
-        return {
-          ...sanitizedRow,
-          items: evaluatedItems,
-          all_items_available: allAvailable,
-          has_deficit: !allAvailable,
-          total_deficit_count: totalDeficitCount
-        };
-      });
-
-      res.json({
-        success: true,
-        count: enrichedSales.length,
-        sales: enrichedSales
-      });
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
+    const verifiedUser = (req as any).verifiedUser;
+    if (!verifiedUser || !verifiedUser.id) {
+      return res.status(401).json({ error: "Sesión requerida." });
     }
+    res.json({ success: true, count: 0, sales: [] });
   });
 
-  // 4. Admin Approves Offline Sale -> Converts atomically into real sale and discounts stock
-  app.post("/api/offline-sales/:id/approve", enforceAdmin, async (req, res) => {
-    const { id } = req.params;
-    const forceOverride = Boolean(req.body.force_override || req.body.force);
-
-    try {
-      if (checkInventoryLock(res)) return;
-
-      const pendingSale = db.prepare('SELECT * FROM offline_pending_sales WHERE id = ?').get(id) as any;
-      if (!pendingSale) {
-        return res.status(404).json({ error: 'La venta offline solicitada no existe o ya no está disponible.' });
-      }
-      if (pendingSale.status !== 'pending') {
-        return res.status(400).json({
-          error: `Esta venta ya fue procesada anteriormente con estado: ${pendingSale.status}.`,
-          status: pendingSale.status,
-          resolved_sale_id: pendingSale.resolved_sale_id
-        });
-      }
-
-      let items: any[] = [];
-      try {
-        items = JSON.parse(pendingSale.items_json || '[]');
-      } catch {
-        return res.status(400).json({ error: 'Formato de artículos inválido en el registro offline.' });
-      }
-
-      // O02 & O03: Aggregate demand by product_id across multi-lines and validate integer quantities
-      const demandByProduct = new Map<number, { totalQty: number, name: string }>();
-      for (const item of items) {
-        const reqQty = Number(item.quantity);
-        if (!Number.isFinite(reqQty) || !Number.isInteger(reqQty) || reqQty <= 0) {
-          return res.status(400).json({ error: `Cantidad inválida para producto #${item.product_id}. Las cantidades deben ser enteros positivos.` });
-        }
-        const existingDemand = demandByProduct.get(item.product_id) || { totalQty: 0, name: item.product_name || `Producto #${item.product_id}` };
-        existingDemand.totalQty += reqQty;
-        demandByProduct.set(item.product_id, existingDemand);
-      }
-
-      await syncSpecificProductsFromCloud(Array.from(demandByProduct.keys()));
-
-      // Check stock availability on aggregated demand
-      const deficitItems: any[] = [];
-      for (const [prodId, demand] of demandByProduct.entries()) {
-        const prod = db.prepare('SELECT id, name, sku, stock FROM products WHERE id = ?').get(prodId) as any;
-        const currentStock = prod ? Number(prod.stock) : 0;
-        // T16: Deduct reserved pending orders to evaluate real net availability
-        const reservedStock = getReservedStock(prodId);
-        const availableStock = Math.max(0, currentStock - reservedStock);
-        if (availableStock < demand.totalQty) {
-          deficitItems.push({
-            product_id: prodId,
-            name: prod?.name || demand.name,
-            current_stock: currentStock,
-            available_stock: availableStock,
-            reserved_stock: reservedStock,
-            requested_quantity: demand.totalQty,
-            deficit: demand.totalQty - availableStock
-          });
-        }
-      }
-
-      if (deficitItems.length > 0 && !forceOverride) {
-        return res.status(409).json({
-          error: 'Hay productos con stock insuficiente para cubrir esta venta offline.',
-          requiresConfirmation: true,
-          deficitItems
-        });
-      }
-
-      const adminUser = (req as any).verifiedUser || (req as any).auditUser || {};
-      const adminId = adminUser.id || 1;
-      const adminName = adminUser.username || 'Admin';
-
-      const offlineGrossSubtotal = items.reduce((acc: number, it: any) => {
-        const q = Math.max(0, Number(it?.quantity || 0));
-        const p = Math.max(0, Number(it?.price || 0));
-        return acc + (q * p);
-      }, 0);
-      const safeDiscount = Math.min(offlineGrossSubtotal, Math.max(0, Number(pendingSale.discount || 0)));
-      const safeTotal = items.length > 0
-        ? Math.max(0, Number((offlineGrossSubtotal - safeDiscount).toFixed(2)))
-        : Math.max(0, Number(pendingSale.total || 0));
-      const safeCurrency = pendingSale.currency || 'BOB';
-      const currentRate = Number(pendingSale.exchange_rate || 6.96);
-      const paymentMethod = pendingSale.payment_method || 'Efectivo';
-      const sellerId = pendingSale.user_id || 1;
-      const clientId = pendingSale.client_id || null;
-
-      // ATOMIC TRANSACTION: Convert to real sale
-      const saleInsert = db.prepare(`
-        INSERT INTO sales 
-        (total, discount, payment_method, user_id, client_id, exchange_rate, currency, cierre_id, notes, client_operation_id, created_at) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
-      `);
-      const itemInsert = db.prepare(`
-        INSERT INTO sale_items 
-        (sale_id, product_id, quantity, price, cost, product_name_snapshot, product_sku_snapshot, subtotal_minor) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      const stockUpdate = db.prepare('UPDATE products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ?');
-
-      const nowIso = getBoliviaISOString();
-      const auditPayloads: any[] = [];
-
-      const txResult = db.transaction(() => {
-        // Atomic inside-transaction guard: verify pendingSale is still 'pending' and not already in `sales`
-        const freshPending = db.prepare('SELECT status, resolved_sale_id, client_operation_id FROM offline_pending_sales WHERE id = ?').get(id) as any;
-        if (freshPending && freshPending.status !== 'pending' && freshPending.resolved_sale_id) {
-          return { saleId: freshPending.resolved_sale_id, itemIds: [], productIds: [], invAuditIds: [], movId: null, accId: null, arId: null, isDuplicate: true };
-        }
-
-        const effectiveOpId = pendingSale.client_operation_id || pendingSale.id;
-        if (effectiveOpId) {
-          const existingOnlineSale = db.prepare('SELECT id FROM sales WHERE client_operation_id = ?').get(effectiveOpId) as any;
-          if (existingOnlineSale) {
-            db.prepare(`
-              UPDATE offline_pending_sales
-              SET status = 'approved', approved_by = ?, approved_at = ?, resolved_sale_id = ?
-              WHERE id = ?
-            `).run(adminId, nowIso, existingOnlineSale.id, id);
-            return { saleId: existingOnlineSale.id, itemIds: [], productIds: [], invAuditIds: [], movId: null, accId: null, arId: null, isDuplicate: true };
-          }
-        }
-
-        ensureSafeAutoincrementSequence(db, ['sales', 'sale_items', 'cash_movements', 'accounts_receivable', 'credit_payments']);
-        // 1. Insert into sales
-        const notesWithAudit = `${pendingSale.notes ? pendingSale.notes + ' | ' : ''}[Offline Autorizado por ${adminName}]`;
-        const sRes = saleInsert.run(
-          safeTotal,
-          safeDiscount,
-          paymentMethod,
-          sellerId,
-          clientId,
-          currentRate,
-          safeCurrency,
-          notesWithAudit,
-          effectiveOpId,
-          nowIso
-        );
-        const saleId = sRes.lastInsertRowid;
-
-        const itemIds: any[] = [];
-        const productIds: any[] = [];
-        const invAuditIds: any[] = [];
-
-        // 2. Insert items and discount stock
-        for (const item of items) {
-          const reqQty = Number(item.quantity) || 1;
-          const reqPrice = Math.max(0, Number(item.price || 0));
-          const prod = db.prepare('SELECT name, sku, price_cost, stock FROM products WHERE id = ?').get(item.product_id) as any;
-          const pName = prod?.name || item.product_name;
-          const pSku = prod?.sku || item.sku || '';
-          const pCost = prod?.price_cost || item.cost || 0;
-          const beforeStock = prod ? prod.stock : 0;
-          const subtotalMinor = reqQty * reqPrice;
-
-          const itemRes = itemInsert.run(saleId, item.product_id, reqQty, reqPrice, pCost, pName, pSku, subtotalMinor);
-          itemIds.push(itemRes.lastInsertRowid);
-
-          stockUpdate.run(reqQty, nowIso, item.product_id);
-          productIds.push(item.product_id);
-
-          // Inventory audit log
-          const invRes = db.prepare(`
-            INSERT INTO inventory_audit_logs 
-            (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-            VALUES (?, ?, ?, 'salida_venta', ?, ?, ?, ?, ?, ?, ?)
-          `).run(
-            item.product_id,
-            pName,
-            pSku,
-            reqQty,
-            reqPrice,
-            adminId,
-            adminName,
-            `Venta Offline #${saleId}`,
-            `Venta offline autorizada por Administrador ${adminName} (Vendedor: ${pendingSale.user_name})`,
-            nowIso
-          );
-          invAuditIds.push(invRes.lastInsertRowid);
-
-          auditPayloads.push({
-            eventType: 'salida_venta',
-            category: 'ventas',
-            module: 'offline_aprobacion',
-            action: 'Salida de mercadería por venta offline aprobada',
-            severity: 'info',
-            entityType: 'producto',
-            entityId: item.product_id,
-            entityName: pName,
-            userId: adminId,
-            userName: adminName,
-            userRole: 'admin',
-            quantityBefore: beforeStock,
-            quantityChanged: -reqQty,
-            quantityAfter: Math.max(0, beforeStock - reqQty),
-            reason: `Venta offline autorizada. Folio original: ${pendingSale.id}. Vendedor: ${pendingSale.user_name}`,
-            status: 'success'
-          });
-        }
-
-        // 3. Cash movements & seller account (O04: only actual cash received in drawer)
-        let movId: any = null;
-        let accId: any = null;
-        const initialAbono = Math.max(0, Number(pendingSale.initial_abono || 0));
-        const receivedAmount = paymentMethod === 'Crédito' ? Math.min(safeTotal, initialAbono) : safeTotal;
-        const receivedAmountInBs = safeCurrency === 'USD' ? (receivedAmount * currentRate) : receivedAmount;
-
-        if (receivedAmount > 0) {
-          const movResult = db.prepare(`
-            INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-            VALUES (?, ?, 'venta', ?, ?, ?, 'pendiente', ?)
-          `).run(sellerId, saleId, receivedAmount, safeCurrency, paymentMethod, `Venta offline aprobada #${saleId}`);
-          movId = movResult.lastInsertRowid;
-
-          db.prepare(`
-            UPDATE cash_accounts
-            SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
-            WHERE seller_id = ?
-          `).run(receivedAmountInBs, sellerId);
-
-          const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
-          accId = accRow?.id;
-        }
-
-        // 4. Client Rewards & Credit Accounts (O04)
-        let arId: any = null;
-        if (clientId) {
-          const spentInBs = safeCurrency === 'USD' ? (safeTotal * currentRate) : safeTotal;
-          const pointsEarned = Math.floor(spentInBs / 10);
-          if (pointsEarned > 0) {
-            db.prepare('UPDATE clients SET points = points + ? WHERE id = ?').run(pointsEarned, clientId);
-          }
-        }
-
-        if (paymentMethod === 'Crédito' && clientId) {
-          const paidAmount = receivedAmount;
-          const remainingDebt = Math.max(0, safeTotal - paidAmount);
-          const statusVal = remainingDebt <= 0 ? 'pagado' : 'pendiente';
-          const arRes = db.prepare(`
-            INSERT INTO accounts_receivable (sale_id, client_id, total_amount, paid_amount, remaining_amount, status, due_date)
-            VALUES (?, ?, ?, ?, ?, ?, NULL)
-          `).run(saleId, clientId, safeTotal, paidAmount, remainingDebt, statusVal);
-          arId = arRes.lastInsertRowid;
-
-          if (paidAmount > 0) {
-            db.prepare(`
-              INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, notes)
-              VALUES (?, ?, ?, ?, 'Anticipo inicial registrado en venta offline')
-            `).run(arId, paidAmount, paymentMethod, adminId);
-          }
-        }
-
-        // 5. Mark offline sale as approved
-        db.prepare(`
-          UPDATE offline_pending_sales 
-          SET status = 'approved', approved_by = ?, approved_at = ?, resolved_sale_id = ?
-          WHERE id = ?
-        `).run(adminId, nowIso, saleId, id);
-
-        return { saleId, itemIds, productIds, invAuditIds, movId, accId, arId };
-      });
-
-      const txExecution = txResult() as any;
-
-      if (txExecution.isDuplicate) {
-        return res.json({
-          success: true,
-          saleId: txExecution.saleId,
-          isDuplicate: true,
-          message: `Esta venta ya había sido registrada previamente como Ticket #${txExecution.saleId}. Se descartó el duplicado automáticamente.`
-        });
-      }
-
-      // Outside TX: system audit logs
-      for (const payload of auditPayloads) {
-        try {
-          insertSystemAuditLog(payload);
-        } catch {}
-      }
-
-      try {
-        insertSystemAuditLog({
-          eventType: 'aprobacion_venta_offline',
-          category: 'ventas',
-          module: 'offline_aprobacion',
-          action: 'Aprobación de Venta Offline',
-          severity: 'info',
-          entityType: 'venta',
-          entityId: txExecution.saleId,
-          entityName: `Ticket Venta #${txExecution.saleId}`,
-          userId: adminId,
-          userName: adminName,
-          userRole: 'admin',
-          priceAfter: safeTotal,
-          reason: `Venta offline ${id} aprobada por admin ${adminName}. Vendedor original: ${pendingSale.user_name}`,
-          status: 'success'
-        });
-      } catch {}
-
-      // Sync explicit sale records only (never run automatic catalog reconciliation)
-
-      const syncMap: Record<string, any[]> = {
-        sales: [txExecution.saleId],
-        sale_items: txExecution.itemIds,
-        products: txExecution.productIds,
-        inventory_audit_logs: txExecution.invAuditIds,
-        offline_pending_sales: [id]
-      };
-      if (txExecution.accId) syncMap.cash_accounts = [txExecution.accId];
-      if (txExecution.movId) syncMap.cash_movements = [txExecution.movId];
-      if (txExecution.arId) syncMap.accounts_receivable = [txExecution.arId];
-
-      syncAfterWrite(syncMap);
-
-      notifyAdminsOfSaleEvent({
-        eventType: 'venta_offline',
-        referenceId: txExecution.saleId,
-        amount: safeTotal,
-        currency: safeCurrency,
-        exchangeRate: currentRate,
-        paymentMethod: paymentMethod || 'Efectivo',
-        sellerUsername: pendingSale.user_name || adminName,
-        sellerId: sellerId,
-        clientName: pendingSale.client_name || null
-      }).catch(() => {});
-
-      res.json({
-        success: true,
-        saleId: txExecution.saleId,
-        message: `Venta offline aprobada con éxito. Registrada formalmente como Ticket #${txExecution.saleId} y stock descontado.`
-      });
-    } catch (e: any) {
-      console.error('[Offline Approve Error]:', e.message);
-      res.status(500).json({ error: e.message });
-    }
+  app.post("/api/offline-sales/:id/approve", enforceAdmin, (_req, res) => {
+    return res.status(410).json(offlineDisabledPayload);
   });
 
-  // 5. Admin Rejects Offline Sale -> Discards without touching inventory
-  app.post("/api/offline-sales/:id/reject", enforceAdmin, (req, res) => {
-    const { id } = req.params;
-    const reason = req.body.reason || 'Rechazado por el Administrador';
-
-    try {
-      const pendingSale = db.prepare('SELECT * FROM offline_pending_sales WHERE id = ?').get(id) as any;
-      if (!pendingSale) {
-        return res.status(404).json({ error: 'La venta offline no existe.' });
-      }
-      if (pendingSale.status !== 'pending') {
-        return res.status(400).json({ error: `La venta ya tiene estado: ${pendingSale.status}.` });
-      }
-
-      const adminUser = (req as any).verifiedUser || (req as any).auditUser || {};
-      const adminId = adminUser.id || 1;
-      const adminName = adminUser.username || 'Admin';
-      const nowIso = getBoliviaISOString();
-
-      db.prepare(`
-        UPDATE offline_pending_sales 
-        SET status = 'rejected', rejection_reason = ?, approved_by = ?, approved_at = ?
-        WHERE id = ?
-      `).run(reason, adminId, nowIso, id);
-
-      try {
-        insertSystemAuditLog({
-          eventType: 'rechazo_venta_offline',
-          category: 'ventas',
-          module: 'offline_aprobacion',
-          action: 'Rechazo de Venta Offline',
-          severity: 'warn',
-          entityType: 'venta_offline',
-          entityId: id,
-          entityName: `Venta Offline ${id}`,
-          userId: adminId,
-          userName: adminName,
-          userRole: 'admin',
-          reason: `Venta offline ${id} (Vendedor: ${pendingSale.user_name}, Total: Bs. ${pendingSale.total}) rechazada: ${reason}`,
-          status: 'rejected'
-        });
-      } catch {}
-
-      syncAfterWrite(['offline_pending_sales', 'system_audit_logs']);
-
-      res.json({
-        success: true,
-        message: 'Venta offline rechazada y archivada. El inventario se mantuvo intacto.'
-      });
-    } catch (e: any) {
-      console.error('[Offline Reject Error]:', e.message);
-      res.status(500).json({ error: e.message });
-    }
+  app.post("/api/offline-sales/:id/reject", enforceAdmin, (_req, res) => {
+    return res.status(410).json(offlineDisabledPayload);
   });
 
   // ==========================================
@@ -12131,25 +11859,45 @@ DIRECTIVAS CRÍTICAS:
   });
 
   // REST API: Shift Control & Reset
-  app.post("/api/shifts/reset", enforceAdmin, (req, res) => {
+  app.post("/api/shifts/reset", enforceAdmin, async (req, res) => {
     const { closed_by } = req.body;
     try {
+      const openRows = db.prepare("SELECT id FROM sales WHERE cierre_id IS NULL AND substr(created_at, 1, 10) = substr(date('now', 'localtime'), 1, 10)").all() as any[];
+      const openSaleIds = openRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
       const todaySales = db.prepare("SELECT COALESCE(SUM(CASE WHEN currency='USD' THEN total * exchange_rate ELSE total END), 0) as total FROM sales WHERE cierre_id IS NULL AND substr(created_at, 1, 10) = substr(date('now', 'localtime'), 1, 10)").get() as any;
-      const totalAmount = todaySales.total;
+      const totalAmount = Number(todaySales?.total || 0);
 
-      let shiftId = 0;
-      db.transaction(() => {
-        // Record shift closure
-        const shiftRes = db.prepare('INSERT INTO shifts (closed_by, total_sales) VALUES (?, ?)').run(closed_by || 1, totalAmount);
-        shiftId = Number(shiftRes.lastInsertRowid);
-        // A05: Mark open sales as closed under this shift without deleting sales or corrupting sale_items
-        db.prepare("UPDATE sales SET cierre_id = ? WHERE cierre_id IS NULL AND substr(created_at, 1, 10) = substr(date('now', 'localtime'), 1, 10)").run(shiftId);
-      })();
+      const { response: shiftResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: openSaleIds.length > 0 ? { sales: openSaleIds } : undefined,
+        executeLocal: () => {
+          let shiftId = 0;
+          db.transaction(() => {
+            ensureSafeAutoincrementSequence(db, ['shifts']);
+            const shiftRes = db.prepare('INSERT INTO shifts (closed_by, total_sales) VALUES (?, ?)').run(closed_by || 1, totalAmount);
+            shiftId = Number(shiftRes.lastInsertRowid);
+            if (openSaleIds.length > 0) {
+              const ph = openSaleIds.map(() => '?').join(', ');
+              db.prepare(`UPDATE sales SET cierre_id = ? WHERE id IN (${ph})`).run(shiftId, ...openSaleIds);
+            }
+          })();
 
-      syncAfterWrite(["shifts", "sales"]);
-      res.json({ success: true, shiftId, totalClosed: totalAmount });
+          const syncMap: Record<string, (string | number)[]> = { shifts: [shiftId] };
+          if (openSaleIds.length > 0) {
+            syncMap.sales = openSaleIds;
+          }
+
+          return {
+            response: { success: true, shiftId, totalClosed: totalAmount },
+            syncMap
+          };
+        }
+      });
+
+      res.json(shiftResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -12181,75 +11929,64 @@ DIRECTIVAS CRÍTICAS:
     }
     try {
       const oldRate = getSystemExchangeRate();
-      
       const userId = effectiveUser.id || 1;
       const userName = effectiveUser.username || 'admin';
       const role = effectiveUser.role || 'admin';
-      const nowIso = getBoliviaISOString();
 
-      const transaction = db.transaction(() => {
-        db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run('exchange_rate', String(numRate), nowIso);
-        db.prepare('INSERT INTO exchange_rate_audit (user_id, username, old_rate, new_rate, changed_at) VALUES (?, ?, ?, ?, ?)')
-          .run(userId, userName, oldRate, numRate, nowIso);
-      });
-      transaction();
+      const { response: rateResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { settingsKeys: ['exchange_rate'] },
+        executeLocal: () => {
+          const nowIso = getBoliviaISOString();
+          let auditRowId = 0;
+          db.transaction(() => {
+            ensureSafeAutoincrementSequence(db, ['exchange_rate_audit']);
+            db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run('exchange_rate', String(numRate), nowIso);
+            const aRes = db.prepare('INSERT INTO exchange_rate_audit (user_id, username, old_rate, new_rate, changed_at) VALUES (?, ?, ?, ?, ?)')
+              .run(userId, userName, oldRate, numRate, nowIso);
+            auditRowId = Number(aRes.lastInsertRowid);
+          })();
 
-      // Immediate synchronous persistence to Cloud Firestore
-      if (firestore) {
-        try {
-          const validation = validateFirestoreWriteOperation(
-            'settings',
-            'exchange_rate',
-            'CREATE',
-            { key: 'exchange_rate', value: String(numRate), updated_at: nowIso },
-            {
-              userId: userId,
-              userName: userName,
+          return {
+            response: { success: true, old_rate: oldRate, new_rate: numRate },
+            syncMap: {
+              settings: ['exchange_rate'],
+              exchange_rate_audit: [auditRowId]
+            },
+            sysAuditLogs: [{
+              eventType: 'modificar_tipo_cambio',
+              category: 'configuracion',
+              module: 'configuracion',
+              action: `Se modificó el tipo de cambio de ${oldRate} a ${numRate}`,
+              severity: 'critical',
+              entityType: 'Tipo de Cambio',
+              entityId: 'exchange_rate',
+              entityName: 'Tipo de Cambio Oficial',
+              userId,
+              userName,
               userRole: role,
-              isSystemDaemon: false
+              reason: req.body.reason || 'Ajuste manual del tipo de cambio',
+              beforeData: { exchange_rate: oldRate },
+              afterData: { exchange_rate: numRate },
+              changedFields: { exchange_rate: { before: oldRate, after: numRate } },
+              status: 'success'
+            }],
+            afterCommit: () => {
+              try {
+                const payload = JSON.stringify({ type: 'exchange_rate_updated', new_rate: numRate, old_rate: oldRate });
+                connectedAlertClients.forEach(client => {
+                  if (client.readyState === 1) client.send(payload);
+                });
+              } catch (_) {}
             }
-          );
-          await setDoc(doc(firestore, getCollectionName('settings'), 'exchange_rate'), validation.enrichedPayload);
-        } catch (fsErr: any) {
-          console.warn("[ExchangeRate] Firestore setDoc note:", fsErr.message);
+          };
         }
-      }
-      
-      try {
-        insertSystemAuditLog({
-          eventType: 'modificar_tipo_cambio',
-          category: 'configuracion',
-          module: 'configuracion',
-          action: `Se modificó el tipo de cambio de ${oldRate} a ${numRate}`,
-          severity: 'critical',
-          entityType: 'Tipo de Cambio',
-          entityId: 'exchange_rate',
-          entityName: 'Tipo de Cambio Oficial',
-          userId: userId,
-          userName: userName,
-          userRole: role,
-          reason: req.body.reason || 'Ajuste manual del tipo de cambio',
-          beforeData: { exchange_rate: oldRate },
-          afterData: { exchange_rate: numRate },
-          changedFields: { exchange_rate: { before: oldRate, after: numRate } },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log exchange rate change:", auditErr.message);
-      }
+      });
 
-      // Real-time broadcast to all connected WebSocket clients across terminals
-      try {
-        const payload = JSON.stringify({ type: 'exchange_rate_updated', new_rate: numRate, old_rate: oldRate });
-        connectedAlertClients.forEach(client => {
-          if (client.readyState === 1) client.send(payload);
-        });
-      } catch (_) {}
-
-      syncAfterWrite(["settings", "exchange_rate_audit", "system_audit_logs"]);
-      res.json({ success: true, old_rate: oldRate, new_rate: numRate });
+      res.json(rateResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -12284,7 +12021,7 @@ DIRECTIVAS CRÍTICAS:
     }
   });
 
-  app.post("/api/settings/kiosk", (req, res) => {
+  app.post("/api/settings/kiosk", async (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
@@ -12306,36 +12043,46 @@ DIRECTIVAS CRÍTICAS:
         });
       }
 
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('kiosk_mode', kiosk_mode ? 'true' : 'false');
-      
-      try {
-        const auditUser = (req as any).auditUser || {};
-        insertSystemAuditLog({
-          eventType: 'modificar_modo_kiosco',
-          category: 'configuracion',
-          module: 'configuracion',
-          action: `Se cambió el estado de bloqueo del Kiosco de ${oldKioskMode ? 'Bloqueado/Solo Kiosco' : 'Desbloqueado/Panel Completo'} a ${kiosk_mode ? 'Bloqueado/Solo Kiosco' : 'Desbloqueado/Panel Completo'}`,
-          severity: 'warning',
-          entityType: 'Configuración de Interfaz',
-          entityId: 'kiosk_mode',
-          entityName: 'Modo Kiosco',
-          userId: auditUser.userId,
-          userName: auditUser.userName || 'admin',
-          userRole: auditUser.userRole,
-          beforeData: { kiosk_mode: oldKioskMode },
-          afterData: { kiosk_mode: !!kiosk_mode },
-          changedFields: { kiosk_mode: { before: oldKioskMode, after: !!kiosk_mode } },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log kiosk mode change:", auditErr.message);
-      }
+      const auditUser = (req as any).auditUser || {};
 
-      syncAfterWrite(["settings", "system_audit_logs"]);
-      try { broadcastAlert(JSON.stringify({ type: "kiosk_mode_changed", kiosk_mode: kiosk_mode ? true : false })); } catch (err) {}
-      res.json({ success: true, kiosk_mode });
-    } catch (e) {
-      res.status(500).json({ error: e.message });
+      const { response: kioskResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { settingsKeys: ['kiosk_mode'] },
+        executeLocal: () => {
+          const nowIso = getBoliviaISOString();
+          db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run('kiosk_mode', kiosk_mode ? 'true' : 'false', nowIso);
+
+          return {
+            response: { success: true, kiosk_mode },
+            syncMap: { settings: ['kiosk_mode'] },
+            sysAuditLogs: [{
+              eventType: 'modificar_modo_kiosco',
+              category: 'configuracion',
+              module: 'configuracion',
+              action: `Se cambió el estado de bloqueo del Kiosco de ${oldKioskMode ? 'Bloqueado/Solo Kiosco' : 'Desbloqueado/Panel Completo'} a ${kiosk_mode ? 'Bloqueado/Solo Kiosco' : 'Desbloqueado/Panel Completo'}`,
+              severity: 'warning',
+              entityType: 'Configuración de Interfaz',
+              entityId: 'kiosk_mode',
+              entityName: 'Modo Kiosco',
+              userId: auditUser.userId,
+              userName: auditUser.userName || 'admin',
+              userRole: auditUser.userRole,
+              beforeData: { kiosk_mode: oldKioskMode },
+              afterData: { kiosk_mode: !!kiosk_mode },
+              changedFields: { kiosk_mode: { before: oldKioskMode, after: !!kiosk_mode } },
+              status: 'success'
+            }],
+            afterCommit: () => {
+              try { broadcastAlert(JSON.stringify({ type: "kiosk_mode_changed", kiosk_mode: kiosk_mode ? true : false })); } catch (err) {}
+            }
+          };
+        }
+      });
+
+      res.json(kioskResp);
+    } catch (e: any) {
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -12369,7 +12116,7 @@ DIRECTIVAS CRÍTICAS:
     }
   });
 
-  app.post("/api/settings/receipt", (req, res) => {
+  app.post("/api/settings/receipt", async (req, res) => {
     try {
       if (isKioskLockedRequest(req)) {
         return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite modificar la plantilla de recibos desde Kiosco." });
@@ -12388,12 +12135,25 @@ DIRECTIVAS CRÍTICAS:
       if (!template) {
         return res.status(400).json({ error: "No se proporcionó plantilla de recibo." });
       }
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
-        .run('receipt_template', JSON.stringify(template));
-      syncAfterWrite("settings");
-      res.json({ success: true, template });
+
+      const { response: receiptResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: { settingsKeys: ['receipt_template'] },
+        executeLocal: () => {
+          const nowIso = getBoliviaISOString();
+          db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+            .run('receipt_template', JSON.stringify(template), nowIso);
+          return {
+            response: { success: true, template },
+            syncMap: { settings: ['receipt_template'] }
+          };
+        }
+      });
+
+      res.json(receiptResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -12487,7 +12247,7 @@ DIRECTIVAS CRÍTICAS:
     }
   });
 
-  app.post("/api/cajas/:userId/close", (req, res) => {
+  app.post("/api/cajas/:userId/close", async (req, res) => {
     if (isKioskLockedRequest(req)) {
       return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: solo un supervisor desbloqueado puede cerrar cajas." });
     }
@@ -12506,30 +12266,66 @@ DIRECTIVAS CRÍTICAS:
     }
 
     try {
-      const targetUser = db.prepare('SELECT username FROM users WHERE id = ?').get(userId) as any;
+      const targetUser = db.prepare('SELECT id, username FROM users WHERE id = ?').get(userId) as any;
       if (!targetUser) {
         return res.status(404).json({ error: "Usuario operador no encontrado." });
       }
 
+      const unclosedSaleRows = db.prepare("SELECT id FROM sales WHERE user_id = ? AND cierre_id IS NULL").all(userId) as any[];
+      const unclosedSaleIds = unclosedSaleRows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0);
       const unclosedSalesNum = db.prepare("SELECT COUNT(*) as count, COALESCE(SUM(CASE WHEN currency = 'USD' THEN total * exchange_rate ELSE total END), 0) as total FROM sales WHERE user_id = ? AND cierre_id IS NULL").get(userId) as any;
 
-      const transaction = db.transaction(() => {
-        // Record closure with authentic verified admin
-        const result = db.prepare('INSERT INTO caja_cierres (user_id, username, admin_id, admin_username, amount, observation, sales_count) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(userId, targetUser.username, verifiedUser.id, verifiedUser.username, unclosedSalesNum.total, observation || "", unclosedSalesNum.count);
-        
-        const closureId = result.lastInsertRowid;
-        
-        // Tag unclosed sales to closure ID
-        db.prepare('UPDATE sales SET cierre_id = ? WHERE user_id = ? AND cierre_id IS NULL').run(closureId, userId);
-        return closureId;
+      const { response: closeResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: unclosedSaleIds.length > 0 ? { sales: unclosedSaleIds } : undefined,
+        executeLocal: () => {
+          let closureId = 0;
+          db.transaction(() => {
+            ensureSafeAutoincrementSequence(db, ['caja_cierres']);
+            const result = db.prepare('INSERT INTO caja_cierres (user_id, username, admin_id, admin_username, amount, observation, sales_count) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run(targetUser.id, targetUser.username, verifiedUser.id, verifiedUser.username, Number(unclosedSalesNum?.total || 0), observation || "", Number(unclosedSalesNum?.count || 0));
+            closureId = Number(result.lastInsertRowid);
+
+            if (unclosedSaleIds.length > 0) {
+              const ph = unclosedSaleIds.map(() => '?').join(', ');
+              db.prepare(`UPDATE sales SET cierre_id = ? WHERE id IN (${ph})`).run(closureId, ...unclosedSaleIds);
+            }
+          })();
+
+          const syncMap: Record<string, (string | number)[]> = { caja_cierres: [closureId] };
+          if (unclosedSaleIds.length > 0) {
+            syncMap.sales = unclosedSaleIds;
+          }
+
+          return {
+            response: { success: true, closureId, amount: Number(unclosedSalesNum?.total || 0) },
+            syncMap,
+            sysAuditLogs: [{
+              eventType: 'cierre_caja',
+              category: 'caja',
+              module: 'cajas',
+              action: `Cierre de caja de ${targetUser.username} (#${closureId})`,
+              severity: 'info',
+              entityType: 'caja_cierre',
+              entityId: closureId,
+              entityName: targetUser.username,
+              userId: verifiedUser.id,
+              userName: verifiedUser.username,
+              userRole: verifiedUser.role,
+              affectedUserId: targetUser.id,
+              affectedUserName: targetUser.username,
+              reason: observation || 'Cierre de caja administrativo',
+              afterData: { closureId, amount: Number(unclosedSalesNum?.total || 0), sales_count: Number(unclosedSalesNum?.count || 0) },
+              status: 'success'
+            }]
+          };
+        }
       });
 
-      const closureId = transaction();
-      syncAfterWrite(["caja_cierres", "sales"]);
-      res.json({ success: true, closureId, amount: unclosedSalesNum.total });
+      res.json(closeResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = Number(e?.statusCode) || 500;
+      res.status(status).json({ error: e.message });
     }
   });
 
@@ -12745,79 +12541,114 @@ DIRECTIVAS CRÍTICAS:
         return res.status(400).json({ error: "No hay productos disponibles para auditar en el alcance seleccionado." });
       }
 
-      const responsePayload = db.transaction(() => {
-        const result = db.prepare(`
-          INSERT INTO inventory_counts (
-            user_id, username, auditor_name, store_name, notes, status, 
-            mode, override_segregation, override_reason, started_at, total_products, category_filter, exclude_zero_stock
-          ) 
-          VALUES (?, ?, ?, ?, ?, 'en_progreso', ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
-        `).run(
-          verifiedUser.id || user_id || 1, 
-          verifiedUser.username || username || 'admin', 
-          assignedAuditor, 
-          store, 
-          notes || (finalMode === 'STANDARD' ? 'Control físico de inventario' : 'Auditoría a ciegas'), 
-          finalMode, 
-          (!isKioskReq && override_segregation) ? 1 : 0, 
-          (!isKioskReq && override_reason) ? override_reason : null, 
-          products.length, 
-          category_filter || null,
-          excludeZero ? 1 : 0
-        );
-        
-        const countId = Number(result.lastInsertRowid);
-        const insertItem = db.prepare(`
-          INSERT INTO inventory_count_items (
-            inventory_count_id, product_id, product_name, product_sku, 
-            expected_quantity, expected_quantity_snapshot, physical_quantity, difference, status
-          )
-          VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'pendiente')
-        `);
+      const forceNewActiveCounts = force_new
+        ? (db.prepare("SELECT id FROM inventory_counts WHERE status IN ('en_progreso', 'pausado')").all() as any[])
+        : [];
+      const watchCountIds = forceNewActiveCounts.map((c) => Number(c.id)).filter((n) => Number.isFinite(n) && n > 0);
 
-        for (const p of products) {
-          insertItem.run(countId, p.id, p.name, p.sku, p.stock, p.stock);
+      const { response: responsePayload, isDuplicate } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOperationId ? String(clientOperationId) : null,
+        watchSnapshots: watchCountIds.length > 0 ? { inventoryCounts: watchCountIds } : undefined,
+        executeLocal: () => {
+          if (clientOperationId) {
+            const dup = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
+            if (dup && dup.response_body) {
+              return { isDuplicate: true, response: JSON.parse(dup.response_body), syncMap: {} };
+            }
+          }
+
+          let cancelledIds: number[] = [];
+          let createdItemIds: number[] = [];
+          const resp = db.transaction(() => {
+            if (force_new) {
+              const activeToCancel = db.prepare("SELECT id FROM inventory_counts WHERE status IN ('en_progreso', 'pausado')").all() as any[];
+              cancelledIds = activeToCancel.map((c) => Number(c.id)).filter((n) => Number.isFinite(n) && n > 0);
+              if (cancelledIds.length > 0) {
+                db.prepare("UPDATE inventory_counts SET status = 'cancelado', notes = 'Cancelada por administrador al forzar nueva auditoría' WHERE status IN ('en_progreso', 'pausado')").run();
+              }
+            }
+
+            const result = db.prepare(`
+              INSERT INTO inventory_counts (
+                user_id, username, auditor_name, store_name, notes, status, 
+                mode, override_segregation, override_reason, started_at, total_products, category_filter, exclude_zero_stock
+              ) 
+              VALUES (?, ?, ?, ?, ?, 'en_progreso', ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
+            `).run(
+              verifiedUser.id || user_id || 1, 
+              verifiedUser.username || username || 'admin', 
+              assignedAuditor, 
+              store, 
+              notes || (finalMode === 'STANDARD' ? 'Control físico de inventario' : 'Auditoría a ciegas'), 
+              finalMode, 
+              (!isKioskReq && override_segregation) ? 1 : 0, 
+              (!isKioskReq && override_reason) ? override_reason : null, 
+              products.length, 
+              category_filter || null,
+              excludeZero ? 1 : 0
+            );
+            
+            const countId = Number(result.lastInsertRowid);
+            const insertItem = db.prepare(`
+              INSERT INTO inventory_count_items (
+                inventory_count_id, product_id, product_name, product_sku, 
+                expected_quantity, expected_quantity_snapshot, physical_quantity, difference, status
+              )
+              VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'pendiente')
+            `);
+
+            for (const p of products) {
+              const itemRes = insertItem.run(countId, p.id, p.name, p.sku, p.stock, p.stock);
+              if (itemRes.lastInsertRowid) createdItemIds.push(Number(itemRes.lastInsertRowid));
+            }
+
+            const out = { success: true, countId, mode: finalMode };
+            if (clientOperationId) {
+              db.prepare(`
+                INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'inventory_count_start', '', ?, 'completed', ?)
+              `).run(String(clientOperationId), JSON.stringify(out), getBoliviaISOString());
+            }
+            return out;
+          })();
+
+          const auditUser = (req as any).auditUser || {};
+          return {
+            response: resp,
+            syncMap: {
+              inventory_counts: [...cancelledIds, resp.countId],
+              ...(createdItemIds.length > 0 ? { inventory_count_items: createdItemIds } : {}),
+            },
+            sysAuditLogs: [
+              {
+                eventType: 'INVENTORY_COUNT_STARTED',
+                category: 'INVENTORY_COUNT',
+                module: isKioskReq ? 'KIOSKO_CHKLST' : 'CONTROL_FISICO',
+                action: `Inicio de Control Físico (${finalMode === 'STANDARD' ? 'Con Visibilidad' : 'A Ciegas'})`,
+                severity: 'INFO',
+                entityType: 'conteo_fisico',
+                entityId: resp.countId,
+                entityName: `Control Físico #${resp.countId} (${store})`,
+                userId: verifiedUser.id || user_id || auditUser.userId || 1,
+                userName: verifiedUser.username || username || auditUser.userName || 'admin',
+                userRole: verifiedUser.role || auditUser.userRole || 'admin',
+                reason: notes || 'Conteo físico de inventario iniciado.',
+                afterData: { total_products: products.length, store, auditor: assignedAuditor, mode: finalMode, kiosk: isKioskReq },
+                status: 'success'
+              }
+            ]
+          };
         }
+      });
 
-        const resp = { success: true, countId, mode: finalMode };
-        if (clientOperationId) {
-          db.prepare(`
-            INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'inventory_count_start', '', ?, 'completed', ?)
-          `).run(String(clientOperationId), JSON.stringify(resp), getBoliviaISOString());
-        }
-        return resp;
-      })();
-
-      // Audit log creation
-      try {
-        const auditUser = (req as any).auditUser || {};
-        insertSystemAuditLog({
-          eventType: 'INVENTORY_COUNT_STARTED',
-          category: 'INVENTORY_COUNT',
-          module: isKioskReq ? 'KIOSKO_CHKLST' : 'CONTROL_FISICO',
-          action: `Inicio de Control Físico (${finalMode === 'STANDARD' ? 'Con Visibilidad' : 'A Ciegas'})`,
-          severity: 'INFO',
-          entityType: 'conteo_fisico',
-          entityId: responsePayload.countId,
-          entityName: `Control Físico #${responsePayload.countId} (${store})`,
-          userId: verifiedUser.id || user_id || auditUser.userId || 1,
-          userName: verifiedUser.username || username || auditUser.userName || 'admin',
-          reason: notes || 'Conteo físico de inventario iniciado.',
-          afterData: { total_products: products.length, store, auditor: assignedAuditor, mode: finalMode, kiosk: isKioskReq },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log count start:", auditErr.message);
+      if (isDuplicate) {
+        return res.status(200).json({ ...responsePayload, isDuplicate: true });
       }
-
-      try {
-        syncAfterWrite(["inventory_counts", "inventory_count_items"]);
-      } catch (_) {}
-
       res.json(responsePayload);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const status = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(status).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -12969,76 +12800,95 @@ DIRECTIVAS CRÍTICAS:
       const responseStatus = (isKioskReq || count.mode === 'BLIND') ? (status === 'pendiente' ? 'pendiente' : 'contado') : status;
       const respBody = { success: true, physical_quantity: physical, status: responseStatus };
 
-      db.transaction(() => {
-        db.prepare(`
-          UPDATE inventory_count_items
-          SET expected_quantity = ?, physical_quantity = ?, difference = ?, status = ?, notes = ?, recount_requested = 0, reviewed_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).run(liveExpected, physical, difference, status, notes || null, itemId);
+      const { response: atomicResp, isDuplicate } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOperationId ? String(clientOperationId) : null,
+        watchSnapshots: {
+          inventoryCounts: [Number(id)],
+          inventoryCountItems: [Number(itemId)]
+        },
+        executeLocal: () => {
+          if (clientOperationId) {
+            const dup = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
+            if (dup && dup.response_body) {
+              return { isDuplicate: true, response: JSON.parse(dup.response_body), syncMap: {} };
+            }
+          }
 
-        const stats = db.prepare(`
-          SELECT 
-            COUNT(*) as total,
-            SUM(CASE WHEN status != 'pendiente' THEN 1 ELSE 0 END) as reviewed,
-            SUM(CASE WHEN status = 'correcto' THEN 1 ELSE 0 END) as correct,
-            SUM(CASE WHEN status = 'diferencia' THEN 1 ELSE 0 END) as diff
-          FROM inventory_count_items
-          WHERE inventory_count_id = ?
-        `).get(id) as any;
+          db.transaction(() => {
+            db.prepare(`
+              UPDATE inventory_count_items
+              SET expected_quantity = ?, physical_quantity = ?, difference = ?, status = ?, notes = ?, recount_requested = 0, reviewed_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(liveExpected, physical, difference, status, notes || null, itemId);
 
-        db.prepare(`
-          UPDATE inventory_counts
-          SET reviewed_products = ?, correct_products = ?, difference_products = ?
-          WHERE id = ?
-        `).run(stats.reviewed || 0, stats.correct || 0, stats.diff || 0, id);
+            const stats = db.prepare(`
+              SELECT 
+                COUNT(*) as total,
+                SUM(CASE WHEN status != 'pendiente' THEN 1 ELSE 0 END) as reviewed,
+                SUM(CASE WHEN status = 'correcto' THEN 1 ELSE 0 END) as correct,
+                SUM(CASE WHEN status = 'diferencia' THEN 1 ELSE 0 END) as diff
+              FROM inventory_count_items
+              WHERE inventory_count_id = ?
+            `).get(id) as any;
 
-        if (clientOperationId) {
-          db.prepare(`
-            INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'inventory_count_item', '', ?, 'completed', ?)
-          `).run(String(clientOperationId), JSON.stringify(respBody), getBoliviaISOString());
+            db.prepare(`
+              UPDATE inventory_counts
+              SET reviewed_products = ?, correct_products = ?, difference_products = ?
+              WHERE id = ?
+            `).run(stats.reviewed || 0, stats.correct || 0, stats.diff || 0, id);
+
+            if (clientOperationId) {
+              db.prepare(`
+                INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'inventory_count_item', '', ?, 'completed', ?)
+              `).run(String(clientOperationId), JSON.stringify(respBody), getBoliviaISOString());
+            }
+          })();
+
+          const auditUser = (req as any).auditUser || {};
+          return {
+            response: respBody,
+            syncMap: {
+              inventory_counts: [Number(id)],
+              inventory_count_items: [Number(itemId)]
+            },
+            sysAuditLogs: [
+              {
+                eventType: 'INVENTORY_COUNT_ITEM_REVIEWED',
+                category: 'INVENTORY_COUNT',
+                module: isKioskReq ? 'KIOSKO_CHKLST' : 'CONTROL_FISICO',
+                action: 'Conteo Físico Registrado',
+                severity: 'info',
+                entityType: 'producto',
+                entityId: item.product_id,
+                entityName: item.product_name,
+                userId: auditUser.userId || verifiedUser?.id || 1,
+                userName: auditUser.userName || verifiedUser?.username || 'auditor',
+                userRole: auditUser.userRole || verifiedUser?.role || 'auditor',
+                quantityAfter: physical,
+                reason: notes || `Cantidad física ingresada: ${physical}`,
+                afterData: { physical_quantity: physical, notes, kiosk: isKioskReq },
+                relatedProductId: item.product_id,
+                status: 'success'
+              }
+            ]
+          };
         }
-      })();
+      });
 
-      try {
-        const auditUser = (req as any).auditUser || {};
-        insertSystemAuditLog({
-          eventType: 'INVENTORY_COUNT_ITEM_REVIEWED',
-          category: 'INVENTORY_COUNT',
-          module: isKioskReq ? 'KIOSKO_CHKLST' : 'CONTROL_FISICO',
-          action: 'Conteo Físico Registrado',
-          severity: 'info',
-          entityType: 'producto',
-          entityId: item.product_id,
-          entityName: item.product_name,
-          userId: auditUser.userId || 1,
-          userName: auditUser.userName || 'auditor',
-          userRole: auditUser.userRole || 'auditor',
-          quantityAfter: physical,
-          reason: notes || `Cantidad física ingresada: ${physical}`,
-          afterData: { physical_quantity: physical, notes, kiosk: isKioskReq },
-          relatedProductId: item.product_id,
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log count item review:", auditErr.message);
+      if (isDuplicate) {
+        return res.status(200).json({ ...atomicResp, isDuplicate: true });
       }
-
-      try {
-        syncAfterWrite({
-          inventory_counts: [Number(id)],
-          inventory_count_items: [Number(itemId)]
-        });
-      } catch (_) {}
-
-      res.json(respBody);
+      res.json(atomicResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
   // Solicitar recuento de productos con discrepancia por el Administrador (Prohibido en Modo Kiosco)
-  app.post("/api/inventory-counts/:id/recount", (req, res) => {
+  app.post("/api/inventory-counts/:id/recount", async (req, res) => {
     const { id } = req.params;
     const { item_ids, reason } = req.body;
     try {
@@ -13064,46 +12914,61 @@ DIRECTIVAS CRÍTICAS:
         return res.status(400).json({ error: "Debe seleccionar al menos un producto para solicitar recuento." });
       }
 
-      const stmt = db.prepare(`
-        UPDATE inventory_count_items
-        SET recount_requested = 1, status = 'requiere_revision', notes = COALESCE(notes || ' | ', '') || ?
-        WHERE id = ? AND inventory_count_id = ?
-      `);
+      const numericItemIds = item_ids.map((x: any) => Number(x)).filter((n: number) => Number.isFinite(n) && n > 0);
 
-      for (const itemId of item_ids) {
-        stmt.run(`[Recuento Solicitado: ${reason || 'Verificar cantidad física'}]`, itemId, id);
-      }
+      const { response: atomicResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: {
+          inventoryCounts: [Number(id)],
+          inventoryCountItems: numericItemIds
+        },
+        executeLocal: () => {
+          db.transaction(() => {
+            const stmt = db.prepare(`
+              UPDATE inventory_count_items
+              SET recount_requested = 1, status = 'requiere_revision', notes = COALESCE(notes || ' | ', '') || ?
+              WHERE id = ? AND inventory_count_id = ?
+            `);
 
-      db.prepare(`UPDATE inventory_counts SET status = 'en_progreso' WHERE id = ?`).run(id);
+            for (const itemId of numericItemIds) {
+              stmt.run(`[Recuento Solicitado: ${reason || 'Verificar cantidad física'}]`, itemId, id);
+            }
 
-      try {
-        insertSystemAuditLog({
-          eventType: 'INVENTORY_RECOUNT_REQUESTED',
-          category: 'INVENTORY_COUNT',
-          module: 'CONTROL_FISICO',
-          action: `Solicitud de Reconteo Parcial (${item_ids.length} artículos)`,
-          severity: 'warning',
-          entityType: 'conteo_fisico',
-          entityId: Number(id),
-          entityName: `Control Físico #${id}`,
-          userId: verifiedUser.id,
-          userName: verifiedUser.username,
-          userRole: verifiedUser.role || 'admin',
-          reason: reason || 'Reconteo de discrepancias solicitado por administración',
-          afterData: { count_id: id, items_count: item_ids.length, item_ids },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log recount request:", auditErr.message);
-      }
+            db.prepare(`UPDATE inventory_counts SET status = 'en_progreso' WHERE id = ?`).run(id);
+          })();
 
-      try {
-        syncAfterWrite(["inventory_counts", "inventory_count_items"]);
-      } catch (_) {}
+          return {
+            response: { success: true, message: `Recuento solicitado para ${numericItemIds.length} artículos.` },
+            syncMap: {
+              inventory_counts: [Number(id)],
+              ...(numericItemIds.length > 0 ? { inventory_count_items: numericItemIds } : {})
+            },
+            sysAuditLogs: [
+              {
+                eventType: 'INVENTORY_RECOUNT_REQUESTED',
+                category: 'INVENTORY_COUNT',
+                module: 'CONTROL_FISICO',
+                action: `Solicitud de Reconteo Parcial (${numericItemIds.length} artículos)`,
+                severity: 'warning',
+                entityType: 'conteo_fisico',
+                entityId: Number(id),
+                entityName: `Control Físico #${id}`,
+                userId: verifiedUser.id,
+                userName: verifiedUser.username,
+                userRole: verifiedUser.role || 'admin',
+                reason: reason || 'Reconteo de discrepancias solicitado por administración',
+                afterData: { count_id: id, items_count: numericItemIds.length, item_ids: numericItemIds },
+                status: 'success'
+              }
+            ]
+          };
+        }
+      });
 
-      res.json({ success: true, message: `Recuento solicitado para ${item_ids.length} artículos.` });
+      res.json(atomicResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -13194,175 +13059,248 @@ DIRECTIVAS CRÍTICAS:
           await syncSpecificProductsFromCloud(affectedProdIds);
         }
 
-        const updatedProdIds: number[] = [];
-        const insertedInvLogIds: number[] = [];
-        
-        const transaction = db.transaction(() => {
-          for (const item of items) {
-            const diff = Number(item.difference || 0);
-
-            if (diff !== 0 && item.status !== 'pendiente') {
-              const p = db.prepare('SELECT stock, price_cost, name, sku FROM products WHERE id = ?').get(item.product_id) as any;
-              if (p) {
-                const oldStock = p.stock;
-                // T02: Apply physical difference observed relative to current live stock
-                const newStock = Math.max(0, oldStock + diff);
-
-                db.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').run(newStock, getBoliviaISOString(), item.product_id);
-                updatedProdIds.push(Number(item.product_id));
-
-                const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-                const absQty = Math.abs(diff);
-
-                const invRes = db.prepare(`
-                  INSERT INTO inventory_audit_logs 
-                  (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                `).run(
-                  item.product_id, p.name, p.sku, logType, absQty, p.price_cost || 0,
-                  verifiedUser.id, verifiedUser.username, `Control Físico #${id}`,
-                  `Ajuste directo por control físico (De ${oldStock} a ${newStock} pz).`,
-                  getBoliviaISOString()
-                );
-                if (invRes.lastInsertRowid) insertedInvLogIds.push(Number(invRes.lastInsertRowid));
+        const { response: applyResp, isDuplicate } = await runAtomicCloudOperation({
+          userContext: extractUserContext(req),
+          clientOperationId: clientOperationId ? String(clientOperationId) : null,
+          watchSnapshots: {
+            inventoryCounts: [Number(id)],
+            inventoryCountItemsByCount: [Number(id)],
+            products: affectedProdIds
+          },
+          executeLocal: () => {
+            if (clientOperationId) {
+              const dup = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
+              if (dup && dup.response_body) {
+                return { isDuplicate: true, response: JSON.parse(dup.response_body), syncMap: {} };
               }
+            }
+
+            const updatedProdIds: number[] = [];
+            const insertedInvLogIds: number[] = [];
+            const sysAuditLogs: any[] = [];
+
+            db.transaction(() => {
+              const liveItems = db.prepare('SELECT * FROM inventory_count_items WHERE inventory_count_id = ?').all(id) as any[];
+              for (const item of liveItems) {
+                const diff = Number(item.difference || 0);
+
+                if (diff !== 0 && item.status !== 'pendiente') {
+                  const p = db.prepare('SELECT stock, price_cost, name, sku FROM products WHERE id = ?').get(item.product_id) as any;
+                  if (p) {
+                    const oldStock = p.stock;
+                    const newStock = Math.max(0, oldStock + diff);
+
+                    db.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').run(newStock, getBoliviaISOString(), item.product_id);
+                    updatedProdIds.push(Number(item.product_id));
+
+                    const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+                    const absQty = Math.abs(diff);
+
+                    const invRes = db.prepare(`
+                      INSERT INTO inventory_audit_logs 
+                      (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    `).run(
+                      item.product_id, p.name, p.sku, logType, absQty, p.price_cost || 0,
+                      verifiedUser.id, verifiedUser.username, `Control Físico #${id}`,
+                      `Ajuste directo por control físico (De ${oldStock} a ${newStock} pz).`,
+                      getBoliviaISOString()
+                    );
+                    if (invRes.lastInsertRowid) insertedInvLogIds.push(Number(invRes.lastInsertRowid));
+
+                    sysAuditLogs.push({
+                      eventType: 'INVENTORY_MANUAL_ADJUSTMENT',
+                      category: 'inventario',
+                      module: 'INVENTARIO',
+                      action: 'Ajuste Directo por Control Físico',
+                      severity: 'warning',
+                      entityType: 'producto',
+                      entityId: item.product_id,
+                      entityName: p.name,
+                      userId: verifiedUser.id,
+                      userName: verifiedUser.username,
+                      userRole: verifiedUser.role || 'admin',
+                      quantityBefore: oldStock,
+                      quantityChanged: diff,
+                      quantityAfter: newStock,
+                      reason: `Ajuste directo por control físico #${id}. Obs: ${notes || 'Conforme'}`,
+                      beforeData: { stock: oldStock },
+                      afterData: { stock: newStock },
+                      relatedProductId: item.product_id,
+                      status: 'success'
+                    });
+                  }
+                }
+              }
+
+              db.prepare(`UPDATE inventory_counts SET status = 'cerrado', completed_at = CURRENT_TIMESTAMP, approved_at = CURRENT_TIMESTAMP, applied_at = CURRENT_TIMESTAMP, approved_by_username = ?, notes = ? WHERE id = ?`)
+                .run(verifiedUser.username, notes || 'Control físico completado y conciliado directamente', id);
+
+              if (clientOperationId) {
+                db.prepare(`
+                  INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                  VALUES (?, 'inventory_count_status', '', ?, 'completed', ?)
+                `).run(String(clientOperationId), JSON.stringify({ success: true, applied: true }), getBoliviaISOString());
+              }
+            })();
+
+            return {
+              response: { success: true, applied: true },
+              syncMap: {
+                inventory_counts: [Number(id)],
+                ...(updatedProdIds.length > 0 ? { products: updatedProdIds } : {}),
+                ...(insertedInvLogIds.length > 0 ? { inventory_audit_logs: insertedInvLogIds } : {})
+              },
+              sysAuditLogs,
+              afterCommit: () => {
+                incrementInventoryVersion();
+              }
+            };
+          }
+        });
+
+        if (isDuplicate) {
+          return res.status(200).json({ ...applyResp, isDuplicate: true });
+        }
+        return res.json(applyResp);
+      }
+
+      const { response: statusResp, isDuplicate: isStatusDup } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOperationId ? String(clientOperationId) : null,
+        watchSnapshots: {
+          inventoryCounts: [Number(id)],
+          inventoryCountItemsByCount: [Number(id)]
+        },
+        executeLocal: () => {
+          if (clientOperationId) {
+            const dup = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
+            if (dup && dup.response_body) {
+              return { isDuplicate: true, response: JSON.parse(dup.response_body), syncMap: {} };
             }
           }
 
-          db.prepare(`UPDATE inventory_counts SET status = 'cerrado', completed_at = CURRENT_TIMESTAMP, approved_at = CURRENT_TIMESTAMP, applied_at = CURRENT_TIMESTAMP, approved_by_username = ?, notes = ? WHERE id = ?`)
-            .run(verifiedUser.username, notes || 'Control físico completado y conciliado directamente', id);
-          incrementInventoryVersion();
-          if (clientOperationId) {
-            db.prepare(`
-              INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-              VALUES (?, 'inventory_count_status', '', ?, 'completed', ?)
-            `).run(String(clientOperationId), JSON.stringify({ success: true, applied: true }), getBoliviaISOString());
+          let pendingItemIds: number[] = [];
+
+          db.transaction(() => {
+            const updateData: any[] = [status];
+            let query = "status = ?";
+
+            if (status === 'finalizado' || status === 'completado') {
+              query += ", completed_at = CURRENT_TIMESTAMP";
+              pendingItemIds = (db
+                .prepare("SELECT id FROM inventory_count_items WHERE inventory_count_id = ? AND status = 'pendiente'")
+                .all(id) as any[])
+                .map((r) => Number(r.id))
+                .filter((n) => Number.isFinite(n) && n > 0);
+
+              const uncountedAction = req.body.uncounted_action || 'omit';
+
+              if (uncountedAction === 'zero') {
+                db.prepare(`
+                  UPDATE inventory_count_items
+                  SET 
+                    physical_quantity = 0,
+                    difference = 0 - expected_quantity,
+                    status = CASE 
+                      WHEN expected_quantity = 0 THEN 'correcto'
+                      ELSE 'diferencia'
+                    END,
+                    reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
+                  WHERE inventory_count_id = ? AND status = 'pendiente'
+                `).run(id);
+              } else {
+                db.prepare(`
+                  UPDATE inventory_count_items
+                  SET 
+                    physical_quantity = expected_quantity,
+                    difference = 0,
+                    status = 'omitido',
+                    notes = COALESCE(notes || ' | ', '') || '[No verificado en esta sesión]',
+                    reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
+                  WHERE inventory_count_id = ? AND status = 'pendiente'
+                `).run(id);
+              }
+
+              const stats = db.prepare(`
+                SELECT 
+                  COUNT(*) as total,
+                  SUM(CASE WHEN status NOT IN ('pendiente', 'omitido') THEN 1 ELSE 0 END) as reviewed,
+                  SUM(CASE WHEN status = 'correcto' THEN 1 ELSE 0 END) as correct,
+                  SUM(CASE WHEN status = 'diferencia' THEN 1 ELSE 0 END) as diff
+                FROM inventory_count_items
+                WHERE inventory_count_id = ?
+              `).get(id) as any;
+
+              const totalProducts = stats?.total || 0;
+              const reviewedProducts = stats?.reviewed || 0;
+              const correctProducts = stats?.correct || 0;
+              const differenceProducts = stats?.diff || 0;
+
+              query += ", total_products = ?, reviewed_products = ?, correct_products = ?, difference_products = ?";
+              updateData.push(totalProducts, reviewedProducts, correctProducts, differenceProducts);
+            }
+            if (notes !== undefined) {
+              query += ", notes = ?";
+              updateData.push(notes);
+            }
+            updateData.push(id);
+
+            db.prepare(`UPDATE inventory_counts SET ${query} WHERE id = ?`).run(...updateData);
+            if (clientOperationId) {
+              db.prepare(`
+                INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'inventory_count_status', '', ?, 'completed', ?)
+              `).run(String(clientOperationId), JSON.stringify({ success: true }), getBoliviaISOString());
+            }
+          })();
+
+          const auditUser = (req as any).auditUser || {};
+          let eventType = 'INVENTORY_COUNT_UPDATED';
+          let action = 'Cambio de estado de conteo';
+          if (status === 'finalizado' || status === 'completado') {
+            eventType = 'INVENTORY_COUNT_COMPLETED';
+            action = 'Conteo físico completado';
+          } else if (status === 'cancelado') {
+            eventType = 'INVENTORY_COUNT_REJECTED';
+            action = 'Conteo físico cancelado';
           }
-        });
 
-        transaction();
-        try {
-          syncAfterWrite({
-            inventory_counts: [Number(id)],
-            ...(updatedProdIds.length > 0 ? { products: updatedProdIds } : {}),
-            ...(insertedInvLogIds.length > 0 ? { inventory_audit_logs: insertedInvLogIds } : {})
-          });
-        } catch (_) {}
-        return res.json({ success: true, applied: true });
-      }
-
-      const updateData: any[] = [status];
-      let query = "status = ?";
-
-      if (status === 'finalizado' || status === 'completado') {
-        query += ", completed_at = CURRENT_TIMESTAMP";
-
-        const uncountedAction = req.body.uncounted_action || 'omit';
-
-        if (uncountedAction === 'zero') {
-          // El operador confirmó explícitamente que los productos no contados no existen en tienda (0 físico)
-          db.prepare(`
-            UPDATE inventory_count_items
-            SET 
-              physical_quantity = 0,
-              difference = 0 - expected_quantity,
-              status = CASE 
-                WHEN expected_quantity = 0 THEN 'correcto'
-                ELSE 'diferencia'
-              END,
-              reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
-            WHERE inventory_count_id = ? AND status = 'pendiente'
-          `).run(id);
-        } else {
-          // Modo seguro por defecto: Los productos no contados se excluyen de diferencias
-          // Se preserva su stock del sistema para no generar faltantes falsos al administrador
-          db.prepare(`
-            UPDATE inventory_count_items
-            SET 
-              physical_quantity = expected_quantity,
-              difference = 0,
-              status = 'omitido',
-              notes = COALESCE(notes || ' | ', '') || '[No verificado en esta sesión]',
-              reviewed_at = COALESCE(reviewed_at, CURRENT_TIMESTAMP)
-            WHERE inventory_count_id = ? AND status = 'pendiente'
-          `).run(id);
+          return {
+            response: { success: true },
+            syncMap: {
+              inventory_counts: [Number(id)],
+              ...(pendingItemIds.length > 0 ? { inventory_count_items: pendingItemIds } : {})
+            },
+            sysAuditLogs: [
+              {
+                eventType,
+                category: 'INVENTORY_COUNT',
+                module: isKioskReq ? 'KIOSKO_CHKLST' : 'CONTROL_FISICO',
+                action,
+                severity: status === 'cancelado' ? 'warning' : 'info',
+                entityType: 'conteo_fisico',
+                entityId: id,
+                entityName: `Sesión de control #${id}`,
+                userId: verifiedUser.id || auditUser.userId || 0,
+                userName: verifiedUser.username || auditUser.userName || 'operador',
+                userRole: verifiedUser.role || auditUser.userRole || 'vendedor',
+                reason: notes || `Sesión de conteo físico cambiada a estado: ${status}`,
+                afterData: { status },
+                status: 'success'
+              }
+            ]
+          };
         }
+      });
 
-        // Recalcular métricas exactas de la sesión al completar
-        const stats = db.prepare(`
-          SELECT 
-            COUNT(*) as total,
-            SUM(CASE WHEN status NOT IN ('pendiente', 'omitido') THEN 1 ELSE 0 END) as reviewed,
-            SUM(CASE WHEN status = 'correcto' THEN 1 ELSE 0 END) as correct,
-            SUM(CASE WHEN status = 'diferencia' THEN 1 ELSE 0 END) as diff
-          FROM inventory_count_items
-          WHERE inventory_count_id = ?
-        `).get(id) as any;
-
-        const totalProducts = stats?.total || 0;
-        const reviewedProducts = stats?.reviewed || 0;
-        const correctProducts = stats?.correct || 0;
-        const differenceProducts = stats?.diff || 0;
-
-        query += ", total_products = ?, reviewed_products = ?, correct_products = ?, difference_products = ?";
-        updateData.push(totalProducts, reviewedProducts, correctProducts, differenceProducts);
+      if (isStatusDup) {
+        return res.status(200).json({ ...statusResp, isDuplicate: true });
       }
-      if (notes !== undefined) {
-        query += ", notes = ?";
-        updateData.push(notes);
-      }
-      updateData.push(id);
-
-      db.prepare(`UPDATE inventory_counts SET ${query} WHERE id = ?`).run(...updateData);
-      if (clientOperationId) {
-        db.prepare(`
-          INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-          VALUES (?, 'inventory_count_status', '', ?, 'completed', ?)
-        `).run(String(clientOperationId), JSON.stringify({ success: true }), getBoliviaISOString());
-      }
-
-      // Audit status change
-      try {
-        const auditUser = (req as any).auditUser || {};
-        let eventType = 'INVENTORY_COUNT_UPDATED';
-        let action = 'Cambio de estado de conteo';
-        if (status === 'finalizado' || status === 'completado') {
-          eventType = 'INVENTORY_COUNT_COMPLETED';
-          action = 'Conteo físico completado';
-        } else if (status === 'cancelado') {
-          eventType = 'INVENTORY_COUNT_REJECTED';
-          action = 'Conteo físico cancelado';
-        }
-
-        insertSystemAuditLog({
-          eventType,
-          category: 'INVENTORY_COUNT',
-          module: 'KIOSKO_CHKLST',
-          action,
-          severity: status === 'cancelado' ? 'warning' : 'info',
-          entityType: 'conteo_fisico',
-          entityId: id,
-          entityName: `Sesión de control #${id}`,
-          userId: verifiedUser.id || auditUser.userId || 0,
-          userName: verifiedUser.username || auditUser.userName || 'operador',
-          userRole: verifiedUser.role || auditUser.userRole || 'vendedor',
-          reason: notes || `Sesión de conteo físico cambiada a estado: ${status}`,
-          afterData: { status },
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Error] Failed to log count status change:", auditErr.message);
-      }
-
-      try {
-        syncAfterWrite(["inventory_counts", "inventory_count_items"]);
-      } catch (syncErr: any) {
-        console.warn("[Sync Warning] Could not sync inventory_counts status update:", syncErr.message);
-      }
-
-      res.json({ success: true });
+      res.json(statusResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -13393,124 +13331,147 @@ DIRECTIVAS CRÍTICAS:
         await syncSpecificProductsFromCloud(approveProdIds);
       }
       
-      const transaction = db.transaction(() => {
-        // Apply stock adjustment to products where difference is non-zero
-        for (const item of items) {
-          const diff = Number(item.difference || 0);
-          if (diff !== 0 && item.status !== 'pendiente') {
-            const p = db.prepare('SELECT stock, price_cost, name, sku FROM products WHERE id = ?').get(item.product_id) as any;
-            if (p) {
-              const oldStock = p.stock;
-              // T02: Apply physical difference observed relative to current live stock
-              const newStock = Math.max(0, oldStock + diff);
-              
-              // Apply adjustment
-              db.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').run(newStock, getBoliviaISOString(), item.product_id);
-              
-              // Log in inventory_audit_logs
-              const logType = item.difference > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
-              const absQty = Math.abs(item.difference);
-              
-              const verifiedApprover = (req as any).verifiedUser || {};
-              const auditUser = (req as any).auditUser || {};
-              const normUserId = verifiedApprover.id || auditUser.userId || admin_id || 0;
-              const normUsername = verifiedApprover.username || auditUser.userName || admin_username || 'administrador';
-              db.prepare(`
-                INSERT INTO inventory_audit_logs 
-                (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              `).run(
-                item.product_id, 
-                p.name, 
-                p.sku, 
-                logType, 
-                absQty, 
-                p.price_cost || 0, 
-                normUserId, 
-                normUsername, 
-                `Conciliación #${id}`, 
-                `Ajuste por control físico (De ${oldStock} a ${newStock} pz). Obs: ${notes || 'Conforme'}`,
-                getBoliviaISOString()
-              );
-
-              // Add professional system audit log
-              try {
-                insertSystemAuditLog({
-                  eventType: 'INVENTORY_MANUAL_ADJUSTMENT',
-                  category: 'inventario',
-                  module: 'INVENTARIO',
-                  action: 'Ajuste de Inventario por Conciliación',
-                  severity: 'warning',
-                  entityType: 'producto',
-                  entityId: item.product_id,
-                  entityName: p.name,
-                  userId: normUserId,
-                  userName: normUsername,
-                  userRole: verifiedApprover.role || 'admin',
-                  quantityBefore: oldStock,
-                  quantityChanged: item.difference,
-                  quantityAfter: newStock,
-                  reason: `Ajuste por control físico conciliado en sesión #${id}. Obs: ${notes || 'Conforme'}`,
-                  beforeData: { stock: oldStock },
-                  afterData: { stock: newStock },
-                  relatedProductId: item.product_id,
-                  status: 'success'
-                });
-              } catch (auditErr: any) {
-                console.warn("[Audit Error] Failed to log adjustment:", auditErr.message);
-              }
+      const { response: approveResp, isDuplicate } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        clientOperationId: clientOperationId ? String(clientOperationId) : null,
+        watchSnapshots: {
+          inventoryCounts: [Number(id)],
+          products: approveProdIds
+        },
+        executeLocal: () => {
+          if (clientOperationId) {
+            const dup = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
+            if (dup && dup.response_body) {
+              return { isDuplicate: true, response: JSON.parse(dup.response_body), syncMap: {} };
             }
           }
-        }
 
-        const finalApprover = (req as any).verifiedUser || {};
-        const finalApproverName = finalApprover.username || admin_username || 'administrador';
-        const finalApproverId = finalApprover.id || admin_id || 0;
+          const updatedProdIds: number[] = [];
+          const insertedInvLogIds: number[] = [];
+          const sysAuditLogs: any[] = [];
 
-        // Close session with approval metadata
-        db.prepare(`
-          UPDATE inventory_counts 
-          SET status = 'cerrado', completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP), approved_at = CURRENT_TIMESTAMP, applied_at = CURRENT_TIMESTAMP, approved_by_username = ?, notes = ?
-          WHERE id = ?
-        `).run(finalApproverName, notes || 'Conciliado y cerrado por administración.', id);
+          db.transaction(() => {
+            const liveItems = db.prepare('SELECT * FROM inventory_count_items WHERE inventory_count_id = ?').all(id) as any[];
+            const verifiedApprover = (req as any).verifiedUser || {};
+            const auditUser = (req as any).auditUser || {};
+            const normUserId = verifiedApprover.id || auditUser.userId || admin_id || 0;
+            const normUsername = verifiedApprover.username || auditUser.userName || admin_username || 'administrador';
 
-        incrementInventoryVersion();
+            for (const item of liveItems) {
+              const diff = Number(item.difference || 0);
+              if (diff !== 0 && item.status !== 'pendiente') {
+                const p = db.prepare('SELECT stock, price_cost, name, sku FROM products WHERE id = ?').get(item.product_id) as any;
+                if (p) {
+                  const oldStock = p.stock;
+                  const newStock = Math.max(0, oldStock + diff);
 
-        if (clientOperationId) {
-          db.prepare(`
-            INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
-            VALUES (?, 'inventory_count_approve', '', ?, 'completed', ?)
-          `).run(String(clientOperationId), JSON.stringify({ success: true }), getBoliviaISOString());
-        }
+                  db.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').run(newStock, getBoliviaISOString(), item.product_id);
+                  updatedProdIds.push(Number(item.product_id));
 
-        // Add overall count approval audit log
-        try {
-          insertSystemAuditLog({
-            eventType: 'INVENTORY_COUNT_APPROVED',
-            category: 'inventario',
-            module: 'INVENTARIO',
-            action: 'Aprobación de Diferencias de Conteo',
-            severity: 'critical',
-            entityType: 'conteo_fisico',
-            entityId: id,
-            entityName: `Sesión de control #${id}`,
-            userId: finalApproverId,
-            userName: finalApproverName,
-            userRole: finalApprover.role || 'admin',
-            reason: notes || 'Conteo conciliado y aprobado por administrador.',
-            afterData: { count_id: id, items_count: items.length },
-            status: 'success'
-          });
-        } catch (auditErr: any) {
-          console.warn("[Audit Error] Failed to log count approval:", auditErr.message);
+                  const logType = diff > 0 ? 'ajuste_incremento' : 'ajuste_decremento';
+                  const absQty = Math.abs(diff);
+
+                  const invRes = db.prepare(`
+                    INSERT INTO inventory_audit_logs 
+                    (product_id, product_name, product_sku, type, quantity, price, user_id, username, reference, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  `).run(
+                    item.product_id,
+                    p.name,
+                    p.sku,
+                    logType,
+                    absQty,
+                    p.price_cost || 0,
+                    normUserId,
+                    normUsername,
+                    `Conciliación #${id}`,
+                    `Ajuste por control físico (De ${oldStock} a ${newStock} pz). Obs: ${notes || 'Conforme'}`,
+                    getBoliviaISOString()
+                  );
+                  if (invRes.lastInsertRowid) insertedInvLogIds.push(Number(invRes.lastInsertRowid));
+
+                  sysAuditLogs.push({
+                    eventType: 'INVENTORY_MANUAL_ADJUSTMENT',
+                    category: 'inventario',
+                    module: 'INVENTARIO',
+                    action: 'Ajuste de Inventario por Conciliación',
+                    severity: 'warning',
+                    entityType: 'producto',
+                    entityId: item.product_id,
+                    entityName: p.name,
+                    userId: normUserId,
+                    userName: normUsername,
+                    userRole: verifiedApprover.role || 'admin',
+                    quantityBefore: oldStock,
+                    quantityChanged: diff,
+                    quantityAfter: newStock,
+                    reason: `Ajuste por control físico conciliado en sesión #${id}. Obs: ${notes || 'Conforme'}`,
+                    beforeData: { stock: oldStock },
+                    afterData: { stock: newStock },
+                    relatedProductId: item.product_id,
+                    status: 'success'
+                  });
+                }
+              }
+            }
+
+            const finalApprover = (req as any).verifiedUser || {};
+            const finalApproverName = finalApprover.username || admin_username || 'administrador';
+            const finalApproverId = finalApprover.id || admin_id || 0;
+
+            db.prepare(`
+              UPDATE inventory_counts 
+              SET status = 'cerrado', completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP), approved_at = CURRENT_TIMESTAMP, applied_at = CURRENT_TIMESTAMP, approved_by_username = ?, notes = ?
+              WHERE id = ?
+            `).run(finalApproverName, notes || 'Conciliado y cerrado por administración.', id);
+
+            if (clientOperationId) {
+              db.prepare(`
+                INSERT OR REPLACE INTO processed_operations (client_operation_id, operation_type, payload_hash, response_body, status, created_at)
+                VALUES (?, 'inventory_count_approve', '', ?, 'completed', ?)
+              `).run(String(clientOperationId), JSON.stringify({ success: true }), getBoliviaISOString());
+            }
+
+            sysAuditLogs.push({
+              eventType: 'INVENTORY_COUNT_APPROVED',
+              category: 'inventario',
+              module: 'INVENTARIO',
+              action: 'Aprobación de Diferencias de Conteo',
+              severity: 'critical',
+              entityType: 'conteo_fisico',
+              entityId: id,
+              entityName: `Sesión de control #${id}`,
+              userId: finalApproverId,
+              userName: finalApproverName,
+              userRole: finalApprover.role || 'admin',
+              reason: notes || 'Conteo conciliado y aprobado por administrador.',
+              afterData: { count_id: id, items_count: liveItems.length },
+              status: 'success'
+            });
+          })();
+
+          return {
+            response: { success: true },
+            syncMap: {
+              inventory_counts: [Number(id)],
+              ...(updatedProdIds.length > 0 ? { products: updatedProdIds } : {}),
+              ...(insertedInvLogIds.length > 0 ? { inventory_audit_logs: insertedInvLogIds } : {})
+            },
+            sysAuditLogs,
+            afterCommit: () => {
+              incrementInventoryVersion();
+            }
+          };
         }
       });
 
-      transaction();
-      syncAfterWrite(["products", "inventory_audit_logs", "inventory_counts", "inventory_count_items"]);
-      res.json({ success: true });
+      if (isDuplicate) {
+        return res.status(200).json({ ...approveResp, isDuplicate: true });
+      }
+      res.json(approveResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -13815,7 +13776,7 @@ DIRECTIVAS CRÍTICAS:
   });
 
   // Liquidar/Cerrar periodo de acumulación y reiniciar caja del vendedor a cero (Exclusivo Propietario / Administrador)
-  app.post("/api/cash-accounts/:sellerId/settle", (req, res) => {
+  app.post("/api/cash-accounts/:sellerId/settle", async (req, res) => {
     if (isKioskLockedRequest(req)) {
       return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se puede liquidar ni resetear cajas desde Kiosco." });
     }
@@ -13834,131 +13795,161 @@ DIRECTIVAS CRÍTICAS:
     }
 
     try {
-      let sellerAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
-      if (!sellerAcc) {
+      const existingAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+      let sellerUsernameForCreate = existingAcc?.seller_username;
+      if (!existingAcc) {
         const uRow = db.prepare('SELECT username FROM users WHERE id = ?').get(sellerId) as any;
         if (!uRow) {
           return res.status(404).json({ error: "Cuenta de caja no encontrada." });
         }
-        db.prepare('INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance) VALUES (?, ?, 0.0)').run(sellerId, uRow.username);
-        sellerAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+        sellerUsernameForCreate = uRow.username;
       }
 
-      const pendingMovements = db.prepare("SELECT * FROM cash_movements WHERE seller_id = ? AND status = 'pendiente'").all(sellerId) as any[];
-      if (pendingMovements.length === 0 && Number(sellerAcc.current_balance || 0) === 0) {
+      const prePendingMovements = db.prepare("SELECT * FROM cash_movements WHERE seller_id = ? AND status = 'pendiente'").all(sellerId) as any[];
+      if (prePendingMovements.length === 0 && Number(existingAcc?.current_balance || 0) === 0) {
         return res.status(400).json({ error: "La caja de este vendedor ya se encuentra liquidada en cero sin movimientos pendientes." });
       }
 
-      const calculated = Number(sellerAcc.current_balance || 0);
-      const hasExplicitDelivered = delivered_amount !== undefined && delivered_amount !== null && String(delivered_amount).trim() !== '' && !Number.isNaN(Number(delivered_amount));
-      const delivered = hasExplicitDelivered ? Number(delivered_amount) : calculated;
-      const difference = Math.round((delivered - calculated) * 100) / 100;
-      const status = Math.abs(difference) < 0.01 ? 'confirmada' : 'con_diferencia';
+      const { response: settleResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: {
+          cashAccounts: 'all',
+          cashMovementsPendingBySeller: [sellerId]
+        },
+        executeLocal: () => {
+          let calculated = 0;
+          let delivered = 0;
+          let difference = 0;
+          let status = 'confirmada';
+          let accId = 0;
+          let sellerUsername = sellerUsernameForCreate || 'vendedor';
+          let settlementId: number | bigint = 0;
+          let updatedMovementIds: number[] = [];
+          let pendingMovements: any[] = [];
 
-      const saleIds = pendingMovements.filter(m => m.sale_id).map(m => m.sale_id);
-      const updatedMovementIds = pendingMovements.map(m => m.id);
-      const nowIso = getBoliviaISOString();
-      const startPeriod = sellerAcc.last_settlement_at || (pendingMovements.length > 0 ? pendingMovements[pendingMovements.length - 1].created_at : nowIso);
+          db.transaction(() => {
+            let sellerAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+            if (!sellerAcc) {
+              db.prepare('INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance) VALUES (?, ?, 0.0)').run(sellerId, sellerUsername);
+              sellerAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+            }
+            if (!sellerAcc) {
+              const notFoundErr: any = new Error("Cuenta de caja no encontrada.");
+              notFoundErr.httpStatus = 404;
+              throw notFoundErr;
+            }
 
-      let settlementId: number | bigint = 0;
-      const transaction = db.transaction(() => {
-        // Create settlement log with authenticated verified admin
-        const resSet = db.prepare(`
-          INSERT INTO cash_settlements 
-          (seller_id, seller_username, admin_id, admin_username, period_start, period_end, calculated_amount, delivered_amount, difference, notes, sale_ids, status, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          sellerId,
-          sellerAcc.seller_username,
-          verifiedUser.id,
-          verifiedUser.username,
-          startPeriod,
-          nowIso,
-          calculated,
-          delivered,
-          difference,
-          notes || 'Liquidación y reseteo de caja a 0.00 Bs.',
-          JSON.stringify(saleIds),
-          status,
-          nowIso
-        );
-        settlementId = resSet.lastInsertRowid;
+            accId = Number(sellerAcc.id);
+            sellerUsername = sellerAcc.seller_username || sellerUsername;
+            pendingMovements = db.prepare("SELECT * FROM cash_movements WHERE seller_id = ? AND status = 'pendiente'").all(sellerId) as any[];
+            if (pendingMovements.length === 0 && Number(sellerAcc.current_balance || 0) === 0) {
+              const emptyErr: any = new Error("La caja de este vendedor ya se encuentra liquidada en cero sin movimientos pendientes.");
+              emptyErr.httpStatus = 400;
+              throw emptyErr;
+            }
 
-        // Update movements to liquidado
-        db.prepare("UPDATE cash_movements SET status = 'liquidado' WHERE seller_id = ? AND status = 'pendiente'").run(sellerId);
+            calculated = Number(sellerAcc.current_balance || 0);
+            const hasExplicitDelivered = delivered_amount !== undefined && delivered_amount !== null && String(delivered_amount).trim() !== '' && !Number.isNaN(Number(delivered_amount));
+            delivered = hasExplicitDelivered ? Number(delivered_amount) : calculated;
+            difference = Math.round((delivered - calculated) * 100) / 100;
+            status = Math.abs(difference) < 0.01 ? 'confirmada' : 'con_diferencia';
 
-        // Reset account balance with canonical ISO timestamp so pullFirestoreToLocal and selfHealCashAccounts respect the settlement cutoff
-        db.prepare(`
-          UPDATE cash_accounts 
-          SET current_balance = 0.0, last_settlement_at = ?, updated_at = ?
-          WHERE seller_id = ?
-        `).run(nowIso, nowIso, sellerId);
+            const saleIds = pendingMovements.filter(m => m.sale_id).map(m => m.sale_id);
+            updatedMovementIds = pendingMovements.map(m => Number(m.id)).filter((n) => Number.isFinite(n) && n > 0);
+            const nowIso = getBoliviaISOString();
+            const startPeriod = sellerAcc.last_settlement_at || (pendingMovements.length > 0 ? pendingMovements[pendingMovements.length - 1].created_at : nowIso);
+
+            const resSet = db.prepare(`
+              INSERT INTO cash_settlements 
+              (seller_id, seller_username, admin_id, admin_username, period_start, period_end, calculated_amount, delivered_amount, difference, notes, sale_ids, status, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              sellerId,
+              sellerUsername,
+              verifiedUser.id,
+              verifiedUser.username,
+              startPeriod,
+              nowIso,
+              calculated,
+              delivered,
+              difference,
+              notes || 'Liquidación y reseteo de caja a 0.00 Bs.',
+              JSON.stringify(saleIds),
+              status,
+              nowIso
+            );
+            settlementId = Number(resSet.lastInsertRowid);
+
+            db.prepare("UPDATE cash_movements SET status = 'liquidado' WHERE seller_id = ? AND status = 'pendiente'").run(sellerId);
+
+            db.prepare(`
+              UPDATE cash_accounts 
+              SET current_balance = 0.0, last_settlement_at = ?, updated_at = ?
+              WHERE seller_id = ?
+            `).run(nowIso, nowIso, sellerId);
+          })();
+
+          const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
+          const currentRate = rateRow ? parseFloat(rateRow.value) : 6.96;
+
+          const salesTickets = pendingMovements.filter(m => m.type === 'venta').map(m => m.sale_id ? `#${m.sale_id}` : 'Venta').join(', ');
+          const expensesList = pendingMovements.filter(m => m.type === 'retiro_manual').map(m => `Retiro/Gasto: ${m.notes || ''} (${m.amount} BOB)`).join('; ');
+          
+          let auditNotesStr = `Liquidación de caja de ${sellerUsername} por admin/propietario ${verifiedUser.username || 'admin'}. `;
+          if (salesTickets) auditNotesStr += `Tickets incluidos: ${salesTickets}. `;
+          if (expensesList) auditNotesStr += `Gastos/Retiros incluidos: ${expensesList}. `;
+          auditNotesStr += `Obs: ${notes || 'Liquidación recibida conforme.'}`;
+
+          return {
+            response: { success: true, calculated, delivered, difference },
+            syncMap: {
+              cash_accounts: [accId],
+              ...(updatedMovementIds.length > 0 ? { cash_movements: updatedMovementIds } : {}),
+              cash_settlements: [Number(settlementId)]
+            },
+            sysAuditLogs: [
+              {
+                event_type: "liquidacion_caja",
+                category: "cajas",
+                module: "cajas",
+                action: "liquidar",
+                severity: difference === 0 ? "info" : "warning",
+                entity_type: "caja_vendedor",
+                entity_id: String(sellerId),
+                entity_name: sellerUsername,
+                user_id: verifiedUser.id,
+                user_name: verifiedUser.username,
+                user_role: verifiedUser.role || 'admin',
+                before_data: JSON.stringify({ current_balance: calculated }),
+                after_data: JSON.stringify({ current_balance: 0.0 }),
+                changed_fields: JSON.stringify({ current_balance: [calculated, 0.0] }),
+                quantity_before: pendingMovements.length,
+                quantity_changed: -pendingMovements.length,
+                quantity_after: 0,
+                price_before: calculated,
+                price_after: delivered,
+                currency: "BOB",
+                exchange_rate: currentRate,
+                reason: auditNotesStr,
+                result: `Arqueo finalizado con diferencia de ${difference.toFixed(2)} Bs.`,
+                status: status,
+                metadata: JSON.stringify({
+                  tickets_count: pendingMovements.filter(m => m.type === 'venta').length,
+                  sales_total: pendingMovements.filter(m => m.type === 'venta').reduce((sum, m) => sum + m.amount, 0),
+                  returns_total: pendingMovements.filter(m => m.type === 'devolucion').reduce((sum, m) => sum + m.amount, 0),
+                  manual_inflows: pendingMovements.filter(m => m.type === 'ingreso_manual').reduce((sum, m) => sum + m.amount, 0),
+                  manual_outflows: pendingMovements.filter(m => m.type === 'retiro_manual').reduce((sum, m) => sum + m.amount, 0)
+                })
+              }
+            ]
+          };
+        }
       });
 
-      transaction();
-
-      syncAfterWrite({
-        cash_accounts: [sellerAcc.id],
-        cash_movements: updatedMovementIds,
-        cash_settlements: [settlementId]
-      });
-
-      // Immediately push the settled account, movements, and settlement record to Firestore
-      Promise.allSettled([
-        pushLocalToFirestore('cash_accounts', [sellerAcc.id]),
-        updatedMovementIds.length > 0 ? pushLocalToFirestore('cash_movements', updatedMovementIds) : Promise.resolve(),
-        pushLocalToFirestore('cash_settlements', [settlementId])
-      ]).catch(() => {});
-
-      // Get current exchange rate for audit log
-      const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
-      const currentRate = rateRow ? parseFloat(rateRow.value) : 6.96;
-
-      const salesTickets = pendingMovements.filter(m => m.type === 'venta').map(m => m.sale_id ? `#${m.sale_id}` : 'Venta').join(', ');
-      const expensesList = pendingMovements.filter(m => m.type === 'retiro_manual').map(m => `Retiro/Gasto: ${m.notes || ''} (${m.amount} BOB)`).join('; ');
-      
-      let auditNotesStr = `Liquidación de caja de ${sellerAcc.seller_username} por admin/propietario ${verifiedUser.username || 'admin'}. `;
-      if (salesTickets) auditNotesStr += `Tickets incluidos: ${salesTickets}. `;
-      if (expensesList) auditNotesStr += `Gastos/Retiros incluidos: ${expensesList}. `;
-      auditNotesStr += `Obs: ${notes || 'Liquidación recibida conforme.'}`;
-
-      insertSystemAuditLog({
-        event_type: "liquidacion_caja",
-        category: "cajas",
-        module: "cajas",
-        action: "liquidar",
-        severity: difference === 0 ? "info" : "warning",
-        entity_type: "caja_vendedor",
-        entity_id: String(sellerId),
-        entity_name: sellerAcc.seller_username,
-        user_id: verifiedUser.id,
-        user_name: verifiedUser.username,
-        user_role: verifiedUser.role || 'admin',
-        before_data: JSON.stringify({ current_balance: calculated }),
-        after_data: JSON.stringify({ current_balance: 0.0 }),
-        changed_fields: JSON.stringify({ current_balance: [calculated, 0.0] }),
-        quantity_before: pendingMovements.length,
-        quantity_changed: -pendingMovements.length,
-        quantity_after: 0,
-        price_before: calculated,
-        price_after: delivered,
-        currency: "BOB",
-        exchange_rate: currentRate,
-        reason: auditNotesStr,
-        result: `Arqueo finalizado con diferencia de ${difference.toFixed(2)} Bs.`,
-        status: status,
-        metadata: JSON.stringify({
-          tickets_count: pendingMovements.filter(m => m.type === 'venta').length,
-          sales_total: pendingMovements.filter(m => m.type === 'venta').reduce((sum, m) => sum + m.amount, 0),
-          returns_total: pendingMovements.filter(m => m.type === 'devolucion').reduce((sum, m) => sum + m.amount, 0),
-          manual_inflows: pendingMovements.filter(m => m.type === 'ingreso_manual').reduce((sum, m) => sum + m.amount, 0),
-          manual_outflows: pendingMovements.filter(m => m.type === 'retiro_manual').reduce((sum, m) => sum + m.amount, 0)
-        })
-      });
-
-      res.json({ success: true, calculated, delivered, difference });
+      res.json(settleResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -14034,7 +14025,7 @@ DIRECTIVAS CRÍTICAS:
   });
 
   // Ingresos / Egresos manuales directos en caja de vendedor
-  app.post("/api/cash-accounts/:sellerId/adjust", enforcePermission('manage_caja'), (req, res) => {
+  app.post("/api/cash-accounts/:sellerId/adjust", enforcePermission('manage_caja'), async (req, res) => {
     const sellerId = Number(req.params.sellerId);
     const { amount, type, notes, payment_method } = req.body; // type = 'ingreso_manual' o 'retiro_manual'
     
@@ -14049,6 +14040,15 @@ DIRECTIVAS CRÍTICAS:
       return res.status(403).json({ error: "No tienes autorización para realizar ajustes en la cuenta de caja de otro vendedor." });
     }
 
+    if (type !== 'ingreso_manual' && type !== 'retiro_manual') {
+      return res.status(400).json({ error: "Tipo de movimiento de caja no reconocido." });
+    }
+
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({ error: "El monto debe ser un número válido mayor a cero." });
+    }
+
     if (!isAdmin) {
       const dbUser = db.prepare('SELECT permissions FROM users WHERE id = ?').get(verifiedUser.id) as any;
       const userPerms = dbUser?.permissions 
@@ -14061,73 +14061,95 @@ DIRECTIVAS CRÍTICAS:
       if (type === 'retiro_manual' && !userPerms.register_withdrawals) {
         return res.status(403).json({ error: "No tienes autorización para registrar retiros o egresos de caja (requiere permiso register_withdrawals)." });
       }
-      if (type !== 'ingreso_manual' && type !== 'retiro_manual') {
-        return res.status(400).json({ error: "Tipo de movimiento de caja no reconocido." });
-      }
     }
     const userId = Number(verifiedUser.id);
 
     try {
       const isIngreso = type === 'ingreso_manual';
-      const adjustedAmount = isIngreso ? Math.abs(Number(amount)) : -Math.abs(Number(amount));
+      const adjustedAmount = isIngreso ? Math.abs(numericAmount) : -Math.abs(numericAmount);
 
       const sellerAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
       if (!sellerAcc) {
         return res.status(404).json({ error: "Cuenta de caja no encontrada." });
       }
 
-      // Fetch user username for audit logging
       const userRow = db.prepare('SELECT username, role FROM users WHERE id = ?').get(userId) as any;
       const userName = userRow?.username || 'admin';
       const actualRole = userRow?.role || userRole || 'admin';
 
-      const transaction = db.transaction(() => {
-        db.prepare(`
-          INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
-          VALUES (?, NULL, ?, ?, 'BOB', ?, 'pendiente', ?)
-        `).run(sellerId, type, adjustedAmount, payment_method || 'Efectivo', notes || 'Ajuste de caja manual');
+      const { response: adjResp } = await runAtomicCloudOperation({
+        userContext: extractUserContext(req),
+        watchSnapshots: {
+          cashAccounts: [Number(sellerAcc.id)]
+        },
+        executeLocal: () => {
+          const freshAcc = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+          if (!freshAcc) {
+            const notFoundErr: any = new Error("Cuenta de caja no encontrada.");
+            notFoundErr.httpStatus = 404;
+            throw notFoundErr;
+          }
 
-        db.prepare(`
-          UPDATE cash_accounts
-          SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
-          WHERE seller_id = ?
-        `).run(adjustedAmount, sellerId);
+          let movId = 0;
+          const nowIso = getBoliviaISOString();
+          const newBalance = Number(freshAcc.current_balance || 0) + adjustedAmount;
+
+          db.transaction(() => {
+            const movRes = db.prepare(`
+              INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes, created_at)
+              VALUES (?, NULL, ?, ?, 'BOB', ?, 'pendiente', ?, ?)
+            `).run(sellerId, type, adjustedAmount, payment_method || 'Efectivo', notes || 'Ajuste de caja manual', nowIso);
+            movId = Number(movRes.lastInsertRowid);
+
+            db.prepare(`
+              UPDATE cash_accounts
+              SET current_balance = current_balance + ?, updated_at = ?
+              WHERE seller_id = ?
+            `).run(adjustedAmount, nowIso, sellerId);
+          })();
+
+          const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
+          const currentRate = rateRow ? parseFloat(rateRow.value) : 6.96;
+
+          return {
+            response: { success: true, newBalance },
+            syncMap: {
+              cash_accounts: [Number(freshAcc.id)],
+              cash_movements: [movId]
+            },
+            sysAuditLogs: [
+              {
+                event_type: type,
+                category: "cajas",
+                module: "cajas",
+                action: isIngreso ? "ingreso_efectivo" : "retiro_efectivo",
+                severity: isIngreso ? "info" : "warning",
+                entity_type: "caja_vendedor",
+                entity_id: String(sellerId),
+                entity_name: freshAcc.seller_username,
+                user_id: userId || 1,
+                user_name: userName,
+                user_role: actualRole,
+                before_data: JSON.stringify({ current_balance: freshAcc.current_balance }),
+                after_data: JSON.stringify({ current_balance: newBalance }),
+                changed_fields: JSON.stringify({ current_balance: [freshAcc.current_balance, newBalance] }),
+                price_before: freshAcc.current_balance,
+                price_after: newBalance,
+                currency: "BOB",
+                exchange_rate: currentRate,
+                reason: notes || (isIngreso ? 'Ingreso de caja manual' : 'Retiro/Gasto de caja manual'),
+                result: `Monto ajustado: ${adjustedAmount.toFixed(2)} Bs. con método ${payment_method || 'Efectivo'}`,
+                status: "completado"
+              }
+            ]
+          };
+        }
       });
 
-      transaction();
-      syncAfterWrite(["cash_accounts", "cash_movements"]);
-
-      const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
-      const currentRate = rateRow ? parseFloat(rateRow.value) : 6.96;
-
-      // Create a nice system audit log entry for this adjustment (especially withdrawals / expenses)
-      insertSystemAuditLog({
-        event_type: type, // 'ingreso_manual' or 'retiro_manual'
-        category: "cajas",
-        module: "cajas",
-        action: isIngreso ? "ingreso_efectivo" : "retiro_efectivo",
-        severity: isIngreso ? "info" : "warning",
-        entity_type: "caja_vendedor",
-        entity_id: String(sellerId),
-        entity_name: sellerAcc.seller_username,
-        user_id: userId || 1,
-        user_name: userName,
-        user_role: actualRole,
-        before_data: JSON.stringify({ current_balance: sellerAcc.current_balance }),
-        after_data: JSON.stringify({ current_balance: sellerAcc.current_balance + adjustedAmount }),
-        changed_fields: JSON.stringify({ current_balance: [sellerAcc.current_balance, sellerAcc.current_balance + adjustedAmount] }),
-        price_before: sellerAcc.current_balance,
-        price_after: sellerAcc.current_balance + adjustedAmount,
-        currency: "BOB",
-        exchange_rate: currentRate,
-        reason: notes || (isIngreso ? 'Ingreso de caja manual' : 'Retiro/Gasto de caja manual'),
-        result: `Monto ajustado: ${adjustedAmount.toFixed(2)} Bs. con método ${payment_method || 'Efectivo'}`,
-        status: "completado"
-      });
-
-      res.json({ success: true, newBalance: sellerAcc.current_balance + adjustedAmount });
+      res.json(adjResp);
     } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const httpStatus = (e as any).httpStatus || ((e as any).code === 'CLOUD_OFFLINE' || (e as any).code === 'CLOUD_SYNC_FAILED' ? 503 : 500);
+      res.status(httpStatus).json({ error: e.message, code: (e as any).code });
     }
   });
 
@@ -14546,7 +14568,7 @@ DIRECTIVAS CRÍTICAS:
       const activeSession = await getAI().live.connect({
         model: "gemini-3.8-live",
         callbacks: {
-          onmessage: (message: LiveServerMessage) => {
+          onmessage: async (message: LiveServerMessage) => {
             if (message.serverContent?.interrupted) {
               safeSend(JSON.stringify({ type: 'interrupted' }));
             }
@@ -14698,40 +14720,67 @@ DIRECTIVAS CRÍTICAS:
                         }]
                       });
                     } else {
-                      const remaining = record.remaining_amount;
+                      const remaining = Number(record.remaining_amount || 0);
                       const actualPayment = Math.min(payAmount, remaining);
-                      const newPaidAmount = record.paid_amount + actualPayment;
+                      const newPaidAmount = Number(record.paid_amount || 0) + actualPayment;
                       const newRemainingAmount = Math.max(0, remaining - actualPayment);
                       const newStatus = newRemainingAmount <= 0 ? 'pagado' : 'pendiente';
+                      const wsAuthUser = (clientWs as any).verifiedUser;
 
-                      const updateTx = db.transaction(() => {
-                        db.prepare(`
-                          INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, notes)
-                          VALUES (?, ?, ?, ?, ?)
-                        `).run(record.id, actualPayment, paymentMethod || 'Efectivo', 1, notes || 'Abono registrado por la IA');
+                      const { response: payResp } = await runAtomicCloudOperation({
+                        userContext: wsAuthUser
+                          ? {
+                              userId: Number(wsAuthUser.id) || null,
+                              userName: String(wsAuthUser.username || 'Sistema'),
+                              userRole: String(wsAuthUser.role || 'admin'),
+                              isSystemDaemon: false
+                            }
+                          : {
+                              userId: 0,
+                              userName: 'Sistema',
+                              userRole: 'sistema',
+                              isSystemDaemon: false
+                            },
+                        watchSnapshots: { accountsReceivable: [Number(record.id)] },
+                        executeLocal: () => {
+                          let creditPayId = 0;
+                          db.transaction(() => {
+                            ensureSafeAutoincrementSequence(db, ['credit_payments']);
+                            const cpRes = db.prepare(`
+                              INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, notes)
+                              VALUES (?, ?, ?, ?, ?)
+                            `).run(record.id, actualPayment, paymentMethod || 'Efectivo', Number(wsAuthUser?.id || 1), notes || 'Abono registrado en sesión de voz');
+                            creditPayId = Number(cpRes.lastInsertRowid);
 
-                        db.prepare(`
-                          UPDATE accounts_receivable
-                          SET paid_amount = ?, remaining_amount = ?, status = ?
-                          WHERE id = ?
-                        `).run(newPaidAmount, newRemainingAmount, newStatus, record.id);
+                            db.prepare(`
+                              UPDATE accounts_receivable
+                              SET paid_amount = ?, remaining_amount = ?, status = ?
+                              WHERE id = ?
+                            `).run(newPaidAmount, newRemainingAmount, newStatus, record.id);
+                          })();
+
+                          return {
+                            response: { actualPayment, newRemainingAmount, newStatus },
+                            syncMap: {
+                              accounts_receivable: [Number(record.id)],
+                              credit_payments: [creditPayId]
+                            },
+                            afterCommit: () => {
+                              safeSend(JSON.stringify({
+                                type: 'action',
+                                action: 'refreshReceivables',
+                                payload: { message: `Se registró un abono de Bs. ${actualPayment.toFixed(2)} para ${record.client_name}.` }
+                              }));
+                            }
+                          };
+                        }
                       });
-
-                      updateTx();
-                      syncAfterWrite(["accounts_receivable", "credit_payments"]);
-
-                      // Instantly broadcast action to update client browser states
-                      safeSend(JSON.stringify({
-                        type: 'action',
-                        action: 'refreshReceivables',
-                        payload: { message: `La IA registró un abono de Bs. ${actualPayment.toFixed(2)} para ${record.client_name}.` }
-                      }));
 
                       activeSession.sendToolResponse({
                         functionResponses: [{
                           id: fc.id,
                           name: fc.name,
-                          response: { result: `Éxito: Se registró abono de Bs. ${actualPayment.toFixed(2)} a favor del cliente ${record.client_name}. Saldo restante: Bs. ${newRemainingAmount.toFixed(2)}. Estado: ${newStatus === 'pagado' ? 'PAGADO TOTALMENTE' : 'PENDIENTE'}.` }
+                          response: { result: `Éxito: Se registró abono de Bs. ${payResp.actualPayment.toFixed(2)} a favor del cliente ${record.client_name}. Saldo restante: Bs. ${payResp.newRemainingAmount.toFixed(2)}. Estado: ${payResp.newStatus === 'pagado' ? 'PAGADO TOTALMENTE' : 'PENDIENTE'}.` }
                         }]
                       });
                     }

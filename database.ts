@@ -1376,6 +1376,153 @@ function sanitizeAuditData(data: any): any {
   return data;
 }
 
+export function buildSystemAuditLogRow(log: any) {
+  const rawBefore = log.beforeData !== undefined ? log.beforeData : log.before_data;
+  const rawAfter = log.afterData !== undefined ? log.afterData : log.after_data;
+  const rawChanged = log.changedFields !== undefined ? log.changedFields : log.changed_fields;
+  const rawMetadata = log.metadata;
+
+  const sanitizedBeforeObj = sanitizeAuditData(rawBefore);
+  const sanitizedAfterObj = sanitizeAuditData(rawAfter);
+  const sanitizedChangedObj = sanitizeAuditData(rawChanged);
+  const sanitizedMetadataObj = sanitizeAuditData(rawMetadata);
+
+  const beforeStr = sanitizedBeforeObj ? (typeof sanitizedBeforeObj === 'object' ? JSON.stringify(sanitizedBeforeObj) : String(sanitizedBeforeObj)) : null;
+  const afterStr = sanitizedAfterObj ? (typeof sanitizedAfterObj === 'object' ? JSON.stringify(sanitizedAfterObj) : String(sanitizedAfterObj)) : null;
+  const changedStr = sanitizedChangedObj ? (typeof sanitizedChangedObj === 'object' ? JSON.stringify(sanitizedChangedObj) : String(sanitizedChangedObj)) : null;
+  const metadataStr = sanitizedMetadataObj ? (typeof sanitizedMetadataObj === 'object' ? JSON.stringify(sanitizedMetadataObj) : String(sanitizedMetadataObj)) : null;
+
+  const pickVal = (a: any, b: any, fallback: any = null) =>
+    (a !== undefined && a !== null) ? a : ((b !== undefined && b !== null) ? b : fallback);
+
+  const rawEntityId = pickVal(log.entityId, log.entity_id, null);
+
+  return {
+    event_type: log.eventType || log.event_type || null,
+    category: log.category || null,
+    module: log.module || null,
+    action: log.action || null,
+    severity: log.severity || 'info',
+    entity_type: log.entityType || log.entity_type || null,
+    entity_id: rawEntityId !== null ? String(rawEntityId) : null,
+    entity_name: log.entityName || log.entity_name || null,
+    user_id: pickVal(log.userId, log.user_id, null),
+    user_name: log.userName || log.user_name || null,
+    user_role: log.userRole || log.user_role || null,
+    affected_user_id: pickVal(log.affectedUserId, log.affected_user_id, null),
+    affected_user_name: log.affectedUserName || log.affected_user_name || null,
+    before_data: beforeStr,
+    after_data: afterStr,
+    changed_fields: changedStr,
+    quantity_before: pickVal(log.quantityBefore, log.quantity_before, null),
+    quantity_changed: pickVal(log.quantityChanged, log.quantity_changed, null),
+    quantity_after: pickVal(log.quantityAfter, log.quantity_after, null),
+    price_before: pickVal(log.priceBefore, log.price_before, null),
+    price_after: pickVal(log.priceAfter, log.price_after, null),
+    currency: log.currency || null,
+    exchange_rate: pickVal(log.exchangeRate, log.exchange_rate, null),
+    reason: log.reason || null,
+    result: log.result || null,
+    status: log.status || 'success',
+    related_sale_id: pickVal(log.relatedSaleId, log.related_sale_id, null),
+    related_ticket: log.relatedTicket || log.related_ticket || null,
+    related_product_id: pickVal(log.relatedProductId, log.related_product_id, null),
+    related_cash_id: pickVal(log.relatedCashId, log.related_cash_id, null),
+    related_inventory_movement_id: pickVal(log.relatedInventoryMovementId, log.related_inventory_movement_id, null),
+    related_session_id: pickVal(log.relatedSessionId, log.related_session_id, null),
+    source_module: log.sourceModule || log.source_module || null,
+    device_info: log.deviceInfo || log.device_info || null,
+    user_agent: log.userAgent || log.user_agent || null,
+    ip_address: log.ipAddress || log.ip_address || null,
+    error_code: log.errorCode || log.error_code || null,
+    error_message: log.errorMessage || log.error_message || null,
+    metadata: metadataStr,
+    correlation_id: log.correlationId || log.correlation_id || null,
+    transaction_id: log.transactionId || log.transaction_id || null,
+    created_at: log.createdAt || log.created_at || getBoliviaISOString()
+  };
+}
+
+export function allocatePreparedSystemAuditLogs(logs: any[]): any[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+  const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM system_audit_logs').get() as any;
+  let seqMax = 0;
+  try {
+    const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'system_audit_logs'").get() as any;
+    seqMax = Number(seqRow?.seq || 0);
+  } catch (_) {}
+  let nextId = Math.max(Number(maxRow?.maxId || 0), seqMax) + 1;
+  return logs.map((log) => ({
+    id: nextId++,
+    ...buildSystemAuditLogRow(log)
+  }));
+}
+
+export function insertCommittedSystemAuditLogs(rows: any[]): number[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO system_audit_logs (
+      id,
+      event_type, category, module, action, severity,
+      entity_type, entity_id, entity_name,
+      user_id, user_name, user_role,
+      affected_user_id, affected_user_name,
+      before_data, after_data, changed_fields,
+      quantity_before, quantity_changed, quantity_after,
+      price_before, price_after, currency, exchange_rate,
+      reason, result, status,
+      related_sale_id, related_ticket, related_product_id,
+      related_cash_id, related_inventory_movement_id, related_session_id,
+      source_module, device_info, user_agent, ip_address,
+      error_code, error_message, metadata, correlation_id, transaction_id, created_at
+    ) VALUES (
+      ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?,
+      ?, ?,
+      ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?
+    )
+  `);
+  const insertedIds: number[] = [];
+  const tx = db.transaction((items: any[]) => {
+    for (const r of items) {
+      stmt.run(
+        r.id,
+        r.event_type, r.category, r.module, r.action, r.severity,
+        r.entity_type, r.entity_id, r.entity_name,
+        r.user_id, r.user_name, r.user_role,
+        r.affected_user_id, r.affected_user_name,
+        r.before_data, r.after_data, r.changed_fields,
+        r.quantity_before, r.quantity_changed, r.quantity_after,
+        r.price_before, r.price_after, r.currency, r.exchange_rate,
+        r.reason, r.result, r.status,
+        r.related_sale_id, r.related_ticket, r.related_product_id,
+        r.related_cash_id, r.related_inventory_movement_id, r.related_session_id,
+        r.source_module, r.device_info, r.user_agent, r.ip_address,
+        r.error_code, r.error_message, r.metadata, r.correlation_id, r.transaction_id, r.created_at
+      );
+      insertedIds.push(Number(r.id));
+    }
+    const maxInserted = Math.max(...insertedIds);
+    try {
+      const seqRow = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'system_audit_logs'").get() as any;
+      if (!seqRow || Number(seqRow.seq || 0) < maxInserted) {
+        db.prepare("INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('system_audit_logs', ?)").run(maxInserted);
+      }
+    } catch (_) {}
+  });
+  tx(rows);
+  return insertedIds;
+}
+
 export function insertSystemAuditLog(log: any) {
   try {
     const stmt = db.prepare(`
@@ -1408,64 +1555,50 @@ export function insertSystemAuditLog(log: any) {
       )
     `);
 
-    const rawBefore = log.beforeData !== undefined ? log.beforeData : log.before_data;
-    const rawAfter = log.afterData !== undefined ? log.afterData : log.after_data;
-    const rawChanged = log.changedFields !== undefined ? log.changedFields : log.changed_fields;
-    const rawMetadata = log.metadata;
-
-    const sanitizedBeforeObj = sanitizeAuditData(rawBefore);
-    const sanitizedAfterObj = sanitizeAuditData(rawAfter);
-    const sanitizedChangedObj = sanitizeAuditData(rawChanged);
-    const sanitizedMetadataObj = sanitizeAuditData(rawMetadata);
-
-    const beforeStr = sanitizedBeforeObj ? (typeof sanitizedBeforeObj === 'object' ? JSON.stringify(sanitizedBeforeObj) : String(sanitizedBeforeObj)) : null;
-    const afterStr = sanitizedAfterObj ? (typeof sanitizedAfterObj === 'object' ? JSON.stringify(sanitizedAfterObj) : String(sanitizedAfterObj)) : null;
-    const changedStr = sanitizedChangedObj ? (typeof sanitizedChangedObj === 'object' ? JSON.stringify(sanitizedChangedObj) : String(sanitizedChangedObj)) : null;
-    const metadataStr = sanitizedMetadataObj ? (typeof sanitizedMetadataObj === 'object' ? JSON.stringify(sanitizedMetadataObj) : String(sanitizedMetadataObj)) : null;
-
+    const row = buildSystemAuditLogRow(log);
     const result = stmt.run(
-      log.eventType || log.event_type || null,
-      log.category || null,
-      log.module || null,
-      log.action || null,
-      log.severity || 'info',
-      log.entityType || log.entity_type || null,
-      log.entityId ? String(log.entityId) : (log.entity_id ? String(log.entity_id) : null),
-      log.entityName || log.entity_name || null,
-      log.userId || log.user_id || null,
-      log.userName || log.user_name || null,
-      log.userRole || log.user_role || null,
-      log.affectedUserId || log.affected_user_id || null,
-      log.affectedUserName || log.affected_user_name || null,
-      beforeStr,
-      afterStr,
-      changedStr,
-      (log.quantityBefore !== undefined && log.quantityBefore !== null) ? log.quantityBefore : ((log.quantity_before !== undefined && log.quantity_before !== null) ? log.quantity_before : null),
-      (log.quantityChanged !== undefined && log.quantityChanged !== null) ? log.quantityChanged : ((log.quantity_changed !== undefined && log.quantity_changed !== null) ? log.quantity_changed : null),
-      (log.quantityAfter !== undefined && log.quantityAfter !== null) ? log.quantityAfter : ((log.quantity_after !== undefined && log.quantity_after !== null) ? log.quantity_after : null),
-      log.priceBefore !== undefined && log.priceBefore !== null ? log.priceBefore : (log.price_before !== undefined && log.price_before !== null ? log.price_before : null),
-      log.priceAfter !== undefined && log.priceAfter !== null ? log.priceAfter : (log.price_after !== undefined && log.price_after !== null ? log.price_after : null),
-      log.currency || null,
-      log.exchangeRate || log.exchange_rate || null,
-      log.reason || null,
-      log.result || log.result || null,
-      log.status || 'success',
-      log.relatedSaleId || log.related_sale_id || null,
-      log.relatedTicket || log.related_ticket || null,
-      log.relatedProductId || log.related_product_id || null,
-      log.relatedCashId || log.related_cash_id || null,
-      log.relatedInventoryMovementId || log.related_inventory_movement_id || null,
-      log.relatedSessionId || log.related_session_id || null,
-      log.sourceModule || log.source_module || null,
-      log.deviceInfo || log.device_info || null,
-      log.userAgent || log.user_agent || null,
-      log.ipAddress || log.ip_address || null,
-      log.errorCode || log.error_code || null,
-      log.errorMessage || log.error_message || null,
-      metadataStr,
-      log.correlationId || log.correlation_id || null,
-      log.transactionId || log.transaction_id || null,
-      log.createdAt || log.created_at || getBoliviaISOString()
+      row.event_type,
+      row.category,
+      row.module,
+      row.action,
+      row.severity,
+      row.entity_type,
+      row.entity_id,
+      row.entity_name,
+      row.user_id,
+      row.user_name,
+      row.user_role,
+      row.affected_user_id,
+      row.affected_user_name,
+      row.before_data,
+      row.after_data,
+      row.changed_fields,
+      row.quantity_before,
+      row.quantity_changed,
+      row.quantity_after,
+      row.price_before,
+      row.price_after,
+      row.currency,
+      row.exchange_rate,
+      row.reason,
+      row.result,
+      row.status,
+      row.related_sale_id,
+      row.related_ticket,
+      row.related_product_id,
+      row.related_cash_id,
+      row.related_inventory_movement_id,
+      row.related_session_id,
+      row.source_module,
+      row.device_info,
+      row.user_agent,
+      row.ip_address,
+      row.error_code,
+      row.error_message,
+      row.metadata,
+      row.correlation_id,
+      row.transaction_id,
+      row.created_at
     );
     return result.lastInsertRowid;
   } catch (err: any) {

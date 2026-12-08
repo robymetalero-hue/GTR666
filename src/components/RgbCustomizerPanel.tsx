@@ -7,14 +7,15 @@ export default function RgbCustomizerPanel() {
     const isAdmin = user?.role === 'admin' || user?.role === 'propietario';
 
     const palettes = [
-        { id: 'aiStudio', name: '✨ AI Studio / Gemini', desc: 'Bordes luminosos azul eléctrico, violeta, magenta y cian estilo Google AI Studio', colors: ['#4285F4', '#8B5CF6', '#EC4899', '#06B6D4', '#3B82F6'] },
-        { id: 'neon', name: '⚡ Ola de Neón', desc: 'Cian eléctrico, azul zafiro, violeta y magenta puro', colors: ['#00F5D4', '#3B82F6', '#8B5CF6', '#EC4899', '#6366F1'] },
-        { id: 'rainbow', name: '🌈 Prisma Luminoso', desc: 'Espectro cromático limpio sin tonos opacos', colors: ['#3B82F6', '#6366F1', '#A855F7', '#EC4899', '#F43F5E', '#8B5CF6'] },
-        { id: 'cyberpunk', name: '🔮 Cyberpunk Atardecer', desc: 'Rosa neón, púrpura profundo y cian sintético', colors: ['#F43F5E', '#D946EF', '#8B5CF6', '#3B82F6', '#06B6D4'] },
-        { id: 'oceanic', name: '🌊 Azul Océano / Deep', desc: 'Azul zafiro, cian luminoso y esmeralda cristalino', colors: ['#2563EB', '#0284C7', '#06B6D4', '#14B8A6', '#10B981'] },
-        { id: 'sunset', name: '🌇 Atardecer de Fuego', desc: 'Coral vibrante, fucsia, violeta y ámbar luminoso', colors: ['#F43F5E', '#EC4899', '#A855F7', '#F97316', '#F59E0B'] },
-        { id: 'aurora', name: '🌌 Aurora Boreal', desc: 'Esmeralda boreal, turquesa, azul real y violeta', colors: ['#10B981', '#06B6D4', '#3B82F6', '#8B5CF6', '#14B8A6'] },
-        { id: 'pastel', name: '🍧 Cristal Pastel', desc: 'Tonalidades suaves de lavanda, rosa y cielo', colors: ['#60A5FA', '#A78BFA', '#F472B6', '#38BDF8', '#818CF8'] },
+        { id: 'aiStudio', name: '✨ AI Studio / Gemini', desc: 'Bordes luminosos azul eléctrico, violeta, magenta y cian estilo Google AI Studio', colors: ['#3B82F6', '#6366F1', '#8B5CF6', '#EC4899', '#06B6D4'] },
+        { id: 'neon', name: '⚡ Ola de Neón', desc: 'Cian eléctrico, azul zafiro, violeta y magenta puro', colors: ['#00F5D4', '#06B6D4', '#3B82F6', '#8B5CF6', '#EC4899'] },
+        { id: 'rainbow', name: '🌈 Prisma Luminoso', desc: 'Espectro cromático limpio sin tonos opacos', colors: ['#3B82F6', '#8B5CF6', '#EC4899', '#F43F5E', '#F59E0B', '#10B981', '#06B6D4'] },
+        { id: 'cyberpunk', name: '🔮 Cyberpunk Atardecer', desc: 'Rosa neón, púrpura profundo y cian sintético', colors: ['#F43F5E', '#D946EF', '#8B5CF6', '#3B82F6', '#00F5D4'] },
+        { id: 'fireIce', name: '🔥 Fuego y Hielo', desc: 'Contraste térmico carmesí, ámbar, violeta y azul glacial', colors: ['#F43F5E', '#FB923C', '#F59E0B', '#A855F7', '#38BDF8'] },
+        { id: 'oceanic', name: '🌊 Azul Océano / Deep', desc: 'Azul zafiro, cian luminoso y esmeralda cristalino', colors: ['#1D4ED8', '#0284C7', '#06B6D4', '#14B8A6', '#6366F1'] },
+        { id: 'sunset', name: '🌇 Atardecer de Fuego', desc: 'Coral vibrante, fucsia, violeta y ámbar luminoso', colors: ['#F43F5E', '#FB7185', '#F97316', '#F59E0B', '#D946EF'] },
+        { id: 'aurora', name: '🌌 Aurora Boreal', desc: 'Esmeralda boreal, turquesa, azul real y violeta', colors: ['#10B981', '#14B8A6', '#06B6D4', '#3B82F6', '#8B5CF6'] },
+        { id: 'pastel', name: '🍧 Cristal Pastel', desc: 'Tonalidades suaves de lavanda, rosa y cielo', colors: ['#60A5FA', '#818CF8', '#C084FC', '#F472B6', '#38BDF8'] },
         { id: 'custom', name: '🎨 Paleta Personalizada', desc: 'Define tus propios colores hexadecimales', colors: [] },
     ];
 
@@ -140,21 +141,16 @@ export default function RgbCustomizerPanel() {
                                             : 'border-slate-200/60 dark:border-slate-850 hover:bg-slate-50 dark:hover:bg-slate-900/40'
                                 }`}
                             >
-                                <div className="flex items-center justify-between">
+                                <div className="flex items-center justify-between gap-2">
                                     <span className="text-[11px] font-extrabold text-slate-800 dark:text-slate-200">
                                         {p.name}
                                     </span>
-                                    {/* Color palette preview bubbles */}
+                                    {/* Color palette preview bar */}
                                     {p.colors.length > 0 && (
-                                        <div className="flex -space-x-1.5 items-center">
-                                            {p.colors.slice(0, 5).map((c, i) => (
-                                                <span
-                                                    key={i}
-                                                    className="w-3 h-3 rounded-full border border-white dark:border-slate-950 shrink-0"
-                                                    style={{ backgroundColor: c }}
-                                                />
-                                            ))}
-                                        </div>
+                                        <span
+                                            className="h-2.5 w-14 rounded-full border border-white/70 dark:border-slate-900 shrink-0 shadow-xs"
+                                            style={{ backgroundImage: `linear-gradient(90deg, ${p.colors.join(', ')})` }}
+                                        />
                                     )}
                                 </div>
                                 <span className="text-[8.5px] font-bold text-slate-400 leading-normal">
@@ -350,18 +346,26 @@ export default function RgbCustomizerPanel() {
             </div>
 
             {/* Live Interactive Preview */}
-            <div className="mt-2 p-4 bg-indigo-500/5 dark:bg-indigo-500/5 border border-indigo-500/10 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="mt-2 p-4 bg-indigo-500/5 dark:bg-indigo-500/5 border border-indigo-500/15 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex flex-col">
-                    <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-black uppercase tracking-wider flex items-center gap-1">
-                        <span className="w-1.5 h-1.5 rounded-full gamer-rgb-glow animate-pulse" />
+                    <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-black uppercase tracking-wider flex items-center gap-1.5">
+                        <Play size={11} className="shrink-0" />
                         Vista Previa Interactiva en Tiempo Real
                     </span>
-                    <span className="text-[8.5px] text-slate-400 font-bold leading-normal">
-                        Prueba cómo reacciona tu diseño RGB configurado al interactuar o pasar el cursor.
+                    <span className="text-[8.5px] text-slate-400 font-bold leading-normal mt-0.5">
+                        Prueba cómo reacciona tu paleta RGB y la suavidad de la animación al pasar el cursor.
                     </span>
                 </div>
-                <div className="gamer-rgb-glow px-4 py-2 text-[10px] font-black rounded-xl text-white text-center shadow-md select-none">
-                    BOTÓN PREVIEW RGB
+                <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="gamer-rgb-border px-3.5 py-2 text-[10px] font-extrabold rounded-xl text-slate-800 dark:text-slate-100 text-center select-none">
+                        Contorno RGB
+                    </div>
+                    <button
+                        type="button"
+                        className="gamer-rgb-glow px-4 py-2 text-[10px] font-black rounded-xl text-white text-center shadow-md select-none cursor-pointer"
+                    >
+                        BOTÓN PREVIEW RGB
+                    </button>
                 </div>
             </div>
         </div>

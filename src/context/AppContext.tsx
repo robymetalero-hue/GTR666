@@ -6,18 +6,8 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { initializeFirestore, getFirestore, doc, setDoc, onSnapshot, getDocFromServer, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { 
-    getOfflineSales, 
-    deleteOfflineSale, 
-    getOfflineActions, 
-    deleteOfflineAction, 
-    saveOfflineAction, 
-    hasOfflineActions, 
-    hasOfflineSales, 
     cacheAppState, 
     getCachedAppState,
-    getOfflineStats,
-    markOperationCompleted,
-    isOperationCompleted,
     purgeStaleOfflineQueuesAndCaches,
     getBoliviaDateString,
     performDailyDeepDeviceWipe
@@ -565,23 +555,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const [autonomousLogs, setAutonomousLogs] = useState<string[]>([]);
     const [apiPingResults, setApiPingResults] = useState<any>(null);
 
-    const offlineGraceStartRef = useRef<number | null>(null);
-
     useEffect(() => {
         const handleOnline = () => {
-            offlineGraceStartRef.current = null;
             setIsOffline(false);
+            setNetworkQuality('online');
             console.log("[Sync] Device returned online. Fetching latest remote database state...");
             fetchProducts();
             fetchClients();
             fetchExchangeRate();
         };
         const handleOffline = () => {
-            // Silent Grace Mode (45s): Do NOT lock the screen immediately on transient Wi-Fi/mobile antenna switches.
-            // Start the 45-second silent grace clock; checkHealth will poll every 2s and only lock if still offline after 45s.
-            if (offlineGraceStartRef.current === null) {
-                offlineGraceStartRef.current = Date.now();
-            }
+            setNetworkLatency(null);
+            setNetworkQuality('offline');
+            setIsOffline(true);
+            setSyncError('Sin conexión a internet. Operación 100% en línea requerida.');
         };
         window.addEventListener('online', handleOnline);
         window.addEventListener('offline', handleOffline);
@@ -1112,52 +1099,87 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     useEffect(() => {
         localStorage.setItem('rgb_theme_settings', JSON.stringify(rgbSettings));
-        
-        let colors: string[] = [];
+
+        const hexToRgba = (hex: string, alpha: number): string => {
+            const clean = (hex || '').replace('#', '').trim();
+            if (!/^[0-9a-fA-F]{6}$/.test(clean)) return `rgba(99, 102, 241, ${alpha})`;
+            const r = parseInt(clean.slice(0, 2), 16);
+            const g = parseInt(clean.slice(2, 4), 16);
+            const b = parseInt(clean.slice(4, 6), 16);
+            return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+        };
+
+        const shadeHex = (hex: string, mixRatio = 0.52): string => {
+            const clean = (hex || '').replace('#', '').trim();
+            if (!/^[0-9a-fA-F]{6}$/.test(clean)) return '#312e81';
+            const r = parseInt(clean.slice(0, 2), 16);
+            const g = parseInt(clean.slice(2, 4), 16);
+            const b = parseInt(clean.slice(4, 6), 16);
+            // Mix toward deep midnight (#0b1024) to preserve hue saturation & guarantee >=7:1 white-text contrast
+            const mr = Math.round(r * (1 - mixRatio) + 11 * mixRatio);
+            const mg = Math.round(g * (1 - mixRatio) + 16 * mixRatio);
+            const mb = Math.round(b * (1 - mixRatio) + 36 * mixRatio);
+            return `rgb(${mr}, ${mg}, ${mb})`;
+        };
+
+        let baseColors: string[] = [];
         switch (rgbSettings.effectType) {
             case 'aiStudio':
-                colors = ['#4285F4', '#8B5CF6', '#EC4899', '#06B6D4', '#3B82F6', '#4285F4'];
+                baseColors = ['#3B82F6', '#6366F1', '#8B5CF6', '#EC4899', '#06B6D4'];
                 break;
             case 'neon':
-                colors = ['#4285F4', '#8B5CF6', '#D946EF', '#06B6D4', '#6366F1', '#4285F4'];
+                baseColors = ['#00F5D4', '#06B6D4', '#3B82F6', '#8B5CF6', '#EC4899'];
                 break;
             case 'rainbow':
-                colors = ['#3B82F6', '#8B5CF6', '#EC4899', '#F43F5E', '#F59E0B', '#10B981', '#06B6D4', '#3B82F6'];
+                baseColors = ['#3B82F6', '#8B5CF6', '#EC4899', '#F43F5E', '#F59E0B', '#10B981', '#06B6D4'];
                 break;
             case 'fireIce':
-                colors = ['#F43F5E', '#FB923C', '#38BDF8', '#6366F1', '#F43F5E'];
+                baseColors = ['#F43F5E', '#FB923C', '#F59E0B', '#A855F7', '#38BDF8', '#2563EB'];
                 break;
             case 'aurora':
-                colors = ['#06B6D4', '#10B981', '#3B82F6', '#8B5CF6', '#06B6D4'];
+                baseColors = ['#10B981', '#14B8A6', '#06B6D4', '#3B82F6', '#8B5CF6'];
                 break;
             case 'cyberpunk':
-                colors = ['#F43F5E', '#A855F7', '#3B82F6', '#06B6D4', '#EC4899', '#F43F5E'];
+                baseColors = ['#F43F5E', '#D946EF', '#8B5CF6', '#3B82F6', '#00F5D4'];
                 break;
             case 'oceanic':
-                colors = ['#2563EB', '#0EA5E9', '#06B6D4', '#14B8A6', '#6366F1', '#2563EB'];
+                baseColors = ['#1D4ED8', '#0284C7', '#06B6D4', '#14B8A6', '#6366F1'];
                 break;
             case 'sunset':
-                colors = ['#F43F5E', '#F97316', '#EC4899', '#8B5CF6', '#F43F5E'];
+                baseColors = ['#F43F5E', '#FB7185', '#F97316', '#F59E0B', '#D946EF'];
                 break;
             case 'pastel':
-                colors = ['#818CF8', '#C084FC', '#F472B6', '#38BDF8', '#34D399', '#818CF8'];
+                baseColors = ['#60A5FA', '#818CF8', '#C084FC', '#F472B6', '#38BDF8', '#34D399'];
                 break;
-            case 'custom':
-                colors = rgbSettings.customColors && rgbSettings.customColors.length > 0
-                    ? [...rgbSettings.customColors, rgbSettings.customColors[0]]
-                    : ['#4285F4', '#8B5CF6', '#EC4899', '#06B6D4', '#4285F4'];
+            case 'custom': {
+                const validCustom = (rgbSettings.customColors || []).filter(c => /^#[0-9a-fA-F]{6}$/.test(c));
+                baseColors = validCustom.length >= 2
+                    ? validCustom
+                    : ['#4285F4', '#8B5CF6', '#EC4899', '#06B6D4'];
                 break;
+            }
             default:
-                colors = ['#4285F4', '#8B5CF6', '#EC4899', '#06B6D4', '#3B82F6', '#4285F4'];
+                baseColors = ['#3B82F6', '#6366F1', '#8B5CF6', '#EC4899', '#06B6D4'];
         }
 
+        // Mirror-loop colors so 0% -> 100% flows continuously without jarring hue jumps
+        const seamlessColors = baseColors.length >= 2
+            ? [...baseColors, ...baseColors.slice(1, -1).reverse(), baseColors[0]]
+            : [...baseColors, baseColors[0] || '#4285F4'];
+
         const angleStr = `${rgbSettings.angle}deg`;
-        const gradient = `linear-gradient(${angleStr}, ${colors.join(', ')})`;
-        
+        const gradient = `linear-gradient(${angleStr}, ${seamlessColors.join(', ')})`;
+
+        const primaryHue = baseColors[0] || '#4285F4';
+        const secondaryHue = baseColors[Math.min(2, baseColors.length - 1)] || baseColors[1] || '#8B5CF6';
+        const accentHue = baseColors[baseColors.length - 1] || secondaryHue;
+
+        const primaryFill = `linear-gradient(135deg, ${shadeHex(primaryHue, 0.36)} 0%, ${shadeHex(secondaryHue, 0.42)} 55%, ${shadeHex(accentHue, 0.48)} 100%)`;
+
         let glowRadius = '14px';
-        let glowColor = 'rgba(99, 102, 241, 0.28)';
+        let glowColor = hexToRgba(primaryHue, 0.28);
         let glowHoverRadius = '22px';
-        let glowHoverColor = 'rgba(139, 92, 246, 0.48)';
+        let glowHoverColor = hexToRgba(secondaryHue, 0.48);
 
         switch (rgbSettings.glowIntensity) {
             case 'none':
@@ -1168,41 +1190,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 break;
             case 'subtle':
                 glowRadius = '8px';
-                glowColor = 'rgba(99, 102, 241, 0.16)';
+                glowColor = hexToRgba(primaryHue, 0.16);
                 glowHoverRadius = '14px';
-                glowHoverColor = 'rgba(139, 92, 246, 0.30)';
+                glowHoverColor = hexToRgba(secondaryHue, 0.30);
                 break;
             case 'normal':
                 glowRadius = '14px';
-                glowColor = 'rgba(99, 102, 241, 0.28)';
+                glowColor = hexToRgba(primaryHue, 0.28);
                 glowHoverRadius = '22px';
-                glowHoverColor = 'rgba(139, 92, 246, 0.48)';
+                glowHoverColor = hexToRgba(secondaryHue, 0.48);
                 break;
             case 'intense':
                 glowRadius = '24px';
-                glowColor = 'rgba(139, 92, 246, 0.45)';
+                glowColor = hexToRgba(primaryHue, 0.44);
                 glowHoverRadius = '34px';
-                glowHoverColor = 'rgba(6, 182, 212, 0.65)';
+                glowHoverColor = hexToRgba(accentHue, 0.62);
                 break;
         }
 
         // Animation timing easing & direction
-        let ease = 'ease-in-out';
+        let ease = 'cubic-bezier(0.4, 0, 0.2, 1)';
         let direction = 'infinite';
 
         if (rgbSettings.animationStyle === 'linear') {
             ease = 'linear';
             direction = 'infinite';
         } else if (rgbSettings.animationStyle === 'smooth') {
-            ease = 'cubic-bezier(0.4, 0, 0.2, 1)';
+            ease = 'cubic-bezier(0.45, 0, 0.55, 1)';
             direction = 'infinite';
         } else if (rgbSettings.animationStyle === 'cyclic') {
-            ease = 'cubic-bezier(0.45, 0, 0.55, 1)';
+            ease = 'cubic-bezier(0.4, 0, 0.2, 1)';
             direction = 'infinite alternate';
         }
 
         const root = document.documentElement;
         root.style.setProperty('--rgb-gradient', gradient);
+        root.style.setProperty('--rgb-primary-fill', primaryFill);
         root.style.setProperty('--rgb-speed', `${rgbSettings.speed}s`);
         root.style.setProperty('--rgb-glow-radius', glowRadius);
         root.style.setProperty('--rgb-glow-color', glowColor);
@@ -1747,274 +1770,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }));
     };
 
-    const syncOfflineActions = async (tempIdMapping: { [key: string]: any } = {}) => {
-        try {
-            const offlineActions = await getOfflineActions();
-            if (offlineActions.length === 0) return;
-
-            console.log(`[Offline Sync] Found ${offlineActions.length} general offline actions to synchronize.`);
-            let successCount = 0;
-
-            // Sort actions by creation time to ensure they run in correct chronological order
-            const sortedActions = [...offlineActions].sort((a, b) => 
-                new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-            );
-
-            for (const action of sortedActions) {
-                if (!action || !action.id) continue;
-                if (inFlightActionIdsRef.current.has(action.id)) continue;
-                if (isOperationCompleted(action.id, action.id)) {
-                    await deleteOfflineAction(action.id);
-                    continue;
-                }
-                inFlightActionIdsRef.current.add(action.id);
-
-                try {
-                    // Replace temp IDs inside payload if needed
-                    let payloadStr = JSON.stringify(action.payload);
-                    Object.keys(tempIdMapping).forEach(tempId => {
-                        payloadStr = payloadStr.replaceAll(tempId, String(tempIdMapping[tempId]));
-                    });
-                    const processedPayload = JSON.parse(payloadStr);
-
-                    // Ensure action has stable client_operation_id for backend deduplication
-                    if (!processedPayload.clientOperationId && !processedPayload.client_operation_id) {
-                        processedPayload.client_operation_id = action.id;
-                    }
-                    const originalActionUserId = processedPayload.user_id || processedPayload.ownerUserId || action.ownerUserId || user?.id;
-                    const originalActionUsername =
-                        processedPayload.user_name ||
-                        processedPayload.username ||
-                        action.ownerUsername ||
-                        (originalActionUserId && user?.id && String(originalActionUserId) === String(user.id) ? user.username : undefined);
-                    if (originalActionUserId) {
-                        processedPayload.user_id = originalActionUserId;
-                        processedPayload.ownerUserId = originalActionUserId;
-                    }
-                    if (originalActionUsername && !processedPayload.user_name) {
-                        processedPayload.user_name = originalActionUsername;
-                    }
-
-                    // Execute fetch call with authorization and original operator context
-                    const authToken = localStorage.getItem('auth_token');
-                    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-                    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-                    if (originalActionUserId) {
-                        headers['x-user-id'] = String(originalActionUserId);
-                    } else if (user) {
-                        headers['x-user-id'] = String(user.id);
-                    }
-                    if (user?.role) {
-                        headers['x-user-role'] = user.role;
-                    }
-                    if (originalActionUsername) {
-                        headers['x-user-username'] = String(originalActionUsername);
-                    } else if (user?.username) {
-                        headers['x-user-username'] = user.username;
-                    }
-
-                    const res = await fetch(action.url, {
-                        method: action.method,
-                        headers,
-                        body: JSON.stringify(processedPayload)
-                    });
-
-                    if (res.ok) {
-                        const responseData = await res.json().catch(() => ({}));
-                        
-                        // If this was a client creation action, map the temp ID to the newly created DB ID
-                        if (action.type === 'create_client' && action.metadata?.tempId && responseData.id) {
-                            tempIdMapping[action.metadata.tempId] = responseData.id;
-                            console.log(`[Offline Sync] Mapped temp ID ${action.metadata.tempId} to actual ID ${responseData.id}`);
-                        }
-
-                        await deleteOfflineAction(action.id);
-                        successCount++;
-                    } else {
-                        const errText = await res.text();
-                        console.error(`[Offline Sync] Server rejected action ${action.id} (Status ${res.status}):`, errText);
-                        
-                        // CRITICAL: NEVER delete actions on 401 (Unauthorized) or 403 (Forbidden)
-                        // If token expired or session is refreshing, preserve them so user work is never lost.
-                        if (res.status === 401 || res.status === 403) {
-                            console.warn(`[Offline Sync] Preserving action ${action.id} in queue until session is revalidated.`);
-                            break; // Stop loop until user re-authenticates
-                        } else if (res.status === 409) {
-                            // Idempotency conflict: action already accounted for on server
-                            console.warn(`[Offline Sync] Action ${action.id} reported 409 Conflict. Removing duplicate from queue.`);
-                            await deleteOfflineAction(action.id);
-                        } else if (res.status === 400 || res.status === 404 || res.status === 422) {
-                            // Retain problematic actions for operator review rather than silently dropping them
-                            console.warn(`[Offline Sync] Action ${action.id} failed validation (${res.status}). Preserving for review.`);
-                        }
-                    }
-                } catch (actionErr) {
-                    console.error(`[Offline Sync] Network failed during sync of action ${action.id}:`, actionErr);
-                    break; // Stop execution on connection loss
-                } finally {
-                    inFlightActionIdsRef.current.delete(action.id);
-                }
-            }
-
-            if (successCount > 0) {
-                safeDispatchEvent('triggerNotification', {
-                    detail: {
-                        message: `✓ Sincronización automática: Se procesaron ${successCount} acción(es) offline con éxito.`,
-                        type: 'success'
-                    }
-                });
-                await fetchProducts();
-                await fetchClients();
-                await fetchDepartments();
-            }
-        } catch (err) {
-            console.error('[Offline Sync] Failed to process general offline actions queue:', err);
-        }
-    };
-
-    const syncOfflineSales = async (tempIdMapping: { [key: string]: any } = {}) => {
-        try {
-            const offlineSales = await getOfflineSales();
-            if (offlineSales.length === 0) return;
-
-            console.log(`[Offline Sync] Found ${offlineSales.length} offline sales to synchronize.`);
-            let newlyQueuedCount = 0;
-            let reconciledDuplicateCount = 0;
-
-            for (const sale of offlineSales) {
-                if (!sale || !sale.id) continue;
-                const opId = sale.salePayload?.clientOperationId || sale.salePayload?.client_operation_id || sale.id;
-
-                // Prevent concurrent duplicate submission of the same offline sale
-                if (inFlightSaleIdsRef.current.has(sale.id) || inFlightSaleIdsRef.current.has(opId)) {
-                    continue;
-                }
-
-                // If already completed in local ledger, purge immediately without re-sending
-                if (isOperationCompleted(opId, sale.id)) {
-                    await deleteOfflineSale(sale.id, opId);
-                    continue;
-                }
-
-                inFlightSaleIdsRef.current.add(sale.id);
-                inFlightSaleIdsRef.current.add(opId);
-
-                try {
-                    let clientId = sale.salePayload.client_id;
-
-                    // If clientId is a temp ID, map it to the actual ID
-                    if (clientId && typeof clientId === 'string' && tempIdMapping[clientId]) {
-                        clientId = tempIdMapping[clientId];
-                        sale.salePayload.client_id = clientId;
-                    }
-
-                    // 1. If we have a client name but no client_id, let's try to register/find the client first
-                    if (sale.clientName && sale.clientName.trim() && !clientId) {
-                        try {
-                            const authToken = localStorage.getItem('auth_token');
-                            const clientHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-                            if (authToken) clientHeaders['Authorization'] = `Bearer ${authToken}`;
-                            if (user) {
-                                clientHeaders['x-user-id'] = String(user.id);
-                                clientHeaders['x-user-role'] = user.role || '';
-                                clientHeaders['x-user-username'] = user.username || '';
-                            }
-
-                            const clientRes = await fetch('/api/clients', {
-                                method: 'POST',
-                                headers: clientHeaders,
-                                body: JSON.stringify({ name: sale.clientName, phone: sale.clientPhone })
-                            });
-                            if (clientRes.ok) {
-                                const clientData = await clientRes.json();
-                                clientId = clientData.id;
-                                sale.salePayload.client_id = clientId;
-                            }
-                        } catch (clientErr) {
-                            console.error('[Offline Sync] Failed to register client offline:', clientErr);
-                        }
-                    }
-
-                    // 2. Submit to Offline Quarantine Queue for Administrator Authorization (preserving the original cashier who created the sale)
-                    const originalSaleUserId = sale.salePayload?.user_id || sale.ownerUserId || user?.id || 1;
-                    const originalSaleUsername =
-                        sale.salePayload?.user_name ||
-                        sale.salePayload?.username ||
-                        sale.ownerUsername ||
-                        (originalSaleUserId && user?.id && String(originalSaleUserId) === String(user.id) ? user.username : undefined) ||
-                        'Vendedor';
-                    const submitPayload = {
-                        ...sale.salePayload,
-                        id: sale.id,
-                        clientOperationId: opId,
-                        client_name: sale.clientName,
-                        client_phone: sale.clientPhone,
-                        user_id: originalSaleUserId,
-                        user_name: originalSaleUsername
-                    };
-
-                    const token = localStorage.getItem('auth_token');
-                    const saleHeaders: Record<string, string> = {
-                        'Content-Type': 'application/json',
-                        'x-user-id': String(originalSaleUserId),
-                        'x-user-username': String(originalSaleUsername)
-                    };
-                    if (token) saleHeaders['Authorization'] = `Bearer ${token}`;
-
-                    const saleRes = await fetch('/api/offline-sales/submit', {
-                        method: 'POST',
-                        headers: saleHeaders,
-                        body: JSON.stringify(submitPayload)
-                    });
-
-                    if (saleRes.ok) {
-                        const resData = await saleRes.json().catch(() => ({}));
-                        markOperationCompleted(opId, sale.id);
-                        await deleteOfflineSale(sale.id, opId);
-
-                        if (resData.status === 'already_approved' || resData.status === 'already_queued' || resData.isDuplicate) {
-                            reconciledDuplicateCount++;
-                        } else {
-                            newlyQueuedCount++;
-                        }
-                    } else {
-                        const errText = await saleRes.text();
-                        console.error(`[Offline Sync] Server rejected offline sale ${sale.id}:`, errText);
-                    }
-                } catch (saleErr) {
-                    console.error(`[Offline Sync] Network failed during sync of sale ${sale.id}:`, saleErr);
-                    break; // Stop syncing remaining if we are still offline or connection breaks
-                } finally {
-                    inFlightSaleIdsRef.current.delete(sale.id);
-                    inFlightSaleIdsRef.current.delete(opId);
-                }
-            }
-
-            if (newlyQueuedCount > 0 || reconciledDuplicateCount > 0) {
-                if (newlyQueuedCount > 0) {
-                    safeDispatchEvent('triggerNotification', {
-                        detail: {
-                            message: `✓ Contingencia Offline: ${newlyQueuedCount} venta(s) enviada(s) a la Bandeja de Autorización del Administrador.`,
-                            type: 'info'
-                        }
-                    });
-                } else if (reconciledDuplicateCount > 0) {
-                    safeDispatchEvent('triggerNotification', {
-                        detail: {
-                            message: `✓ Sincronización inteligente: ${reconciledDuplicateCount} venta(s) en cola ya estaban registradas en línea y se descartó el duplicado automáticamente.`,
-                            type: 'success'
-                        }
-                    });
-                }
-                // Refresh local lists with forced fresh fetch
-                sessionStorage.removeItem('last_inventory_version');
-                await fetchProducts(undefined, true);
-                await fetchClients();
-            }
-        } catch (err) {
-            console.error('[Offline Sync] Failed to process offline sales queue:', err);
-        }
-    };
+    // Offline queues permanently disabled (100% Online Atomic Cloud Architecture).
 
     const triggerOnlineSync = async (forceFull = false) => {
         if (navigator.onLine === false) return;
@@ -2184,106 +1940,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, [user?.id, user?.username, user?.role]);
 
 
-    // Global Offline Queue and Connectivity Monitoring
+    // Strict 100% Online & Cloud Connectivity Monitoring (zero legacy offline queue counts)
     const refreshOfflineStats = async () => {
-        try {
-            const s = await getOfflineStats();
-            setPendingSalesCount(s.salesCount);
-            setPendingActionsCount(s.actionsCount);
-        } catch (e) {
-            // Ignore if db is initializing
-        }
+        setPendingSalesCount(0);
+        setPendingActionsCount(0);
     };
 
     useEffect(() => {
+        purgeStaleOfflineQueuesAndCaches().catch(() => {});
         refreshOfflineStats();
-        const handleQueueChange = () => {
-            refreshOfflineStats();
-        };
         const handleOpenModal = () => {
             setIsOfflineModalOpen(true);
         };
-        window.addEventListener('offline_queue_changed', handleQueueChange);
         window.addEventListener('open-offline-manager', handleOpenModal);
         return () => {
-            window.removeEventListener('offline_queue_changed', handleQueueChange);
             window.removeEventListener('open-offline-manager', handleOpenModal);
         };
     }, []);
 
-    // Periodic network health check with 45-second Silent Grace Mode, automatic 45s sync, and zero background consumption
+    // Immediate Online + Cloud Firestore health check (no 45s silent grace period hiding disconnections)
     useEffect(() => {
         let timer: any = null;
-        let fastGraceTimer: any = null;
-        let graceEndTimer: any = null;
         let isCancelled = false;
-        const SILENT_GRACE_PERIOD_MS = 45000; // 45 seconds of silent tolerance before showing any offline screen
 
-        const stopFastGracePolling = () => {
-            if (fastGraceTimer) {
-                clearInterval(fastGraceTimer);
-                fastGraceTimer = null;
-            }
-            if (graceEndTimer) {
-                clearTimeout(graceEndTimer);
-                graceEndTimer = null;
-            }
-        };
-
-        const startFastGracePolling = () => {
-            if (!fastGraceTimer && !isCancelled) {
-                fastGraceTimer = setInterval(() => {
-                    if (!isCancelled) checkHealth(true);
-                }, 2000);
-            }
-            if (!graceEndTimer && !isCancelled && offlineGraceStartRef.current !== null) {
-                const remainingMs = Math.max(500, SILENT_GRACE_PERIOD_MS - (Date.now() - offlineGraceStartRef.current));
-                graceEndTimer = setTimeout(() => {
-                    graceEndTimer = null;
-                    if (!isCancelled) {
-                        // At the exact end of the 45 seconds, automatically attempt live synchronization
-                        checkHealth(true);
-                    }
-                }, remainingMs);
-            }
-        };
-
-        const handleConnectionFailure = () => {
+        const handleConnectionFailure = (reason?: string) => {
             if (isCancelled) return;
-            // When screen is off or tab is in background, ignore aborted fetches completely (zero consumption)
-            const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-            if (isHidden) {
-                return;
-            }
-
-            if (offlineGraceStartRef.current === null) {
-                offlineGraceStartRef.current = Date.now();
-            }
-
-            const elapsedMs = Date.now() - offlineGraceStartRef.current;
-            if (elapsedMs >= SILENT_GRACE_PERIOD_MS) {
-                setNetworkLatency(null);
-                setNetworkQuality('offline');
-                setIsOffline(true);
-            } else {
-                // Silent Grace Period active (< 45s): keep isOffline = false, show zero warnings, and poll every 2s
-                startFastGracePolling();
-            }
+            setNetworkLatency(null);
+            setNetworkQuality('offline');
+            setIsOffline(true);
+            if (reason) setSyncError(reason);
         };
 
         const checkHealth = async (isRecoveryAttempt = false) => {
-            // Zero background consumption when screen is off or browser is minimized
             if (!isRecoveryAttempt && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
                 return;
             }
 
             if (typeof navigator !== 'undefined' && !navigator.onLine) {
-                handleConnectionFailure();
+                handleConnectionFailure('Sin conexión a internet en el dispositivo.');
                 return;
             }
 
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 3500);
+            const timeoutId = setTimeout(() => controller.abort(), 5000);
             const startTime = performance.now();
 
             try {
@@ -2297,41 +1996,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
                 if (!isCancelled) {
                     if (res.ok) {
-                        const wasRecoveringFromGrace = offlineGraceStartRef.current !== null || isOffline;
-                        offlineGraceStartRef.current = null;
-                        stopFastGracePolling();
+                        const data = await res.json().catch(() => null);
+                        if (data && data.cloudConnected === false) {
+                            handleConnectionFailure(data.lastCloudError || 'Cloud Firestore desconectado.');
+                            return;
+                        }
+                        const wasOffline = isOffline;
                         setNetworkLatency(latency);
                         const quality = latency > 600 ? 'unstable' : 'online';
                         setNetworkQuality(quality);
                         setIsOffline(false);
-                        if (wasRecoveringFromGrace) {
-                            // Notify any active checkout waiting on the 45s grace window and refresh live catalog
-                            window.dispatchEvent(new CustomEvent('gtr-grace-sync-now'));
+                        setSyncError(null);
+                        if (wasOffline) {
                             fetchProducts().catch(() => {});
                             fetchExchangeRate().catch(() => {});
                         }
                     } else {
-                        handleConnectionFailure();
+                        handleConnectionFailure(`Servidor no disponible (HTTP ${res.status})`);
                     }
                 }
             } catch (err: any) {
                 clearTimeout(timeoutId);
-                handleConnectionFailure();
+                handleConnectionFailure('No se pudo contactar al servidor en línea.');
             }
         };
 
         const handleWakeUpOrFocus = () => {
             if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            // Reset grace timer when device screen wakes up so Wi-Fi/4G has a fresh 45s silent window to reconnect
-            if (!isOffline) {
-                offlineGraceStartRef.current = null;
-            }
             checkHealth(true);
         };
 
         checkHealth(true);
-        // 30s interval when online to minimize server/network usage; 2s when recovering
-        const intervalMs = isOffline ? 2000 : 30000;
+        const intervalMs = isOffline ? 3000 : 30000;
         timer = setInterval(() => checkHealth(false), intervalMs);
 
         window.addEventListener('focus', handleWakeUpOrFocus);
@@ -2342,7 +2038,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return () => {
             isCancelled = true;
             if (timer) clearInterval(timer);
-            stopFastGracePolling();
             window.removeEventListener('focus', handleWakeUpOrFocus);
             window.removeEventListener('pageshow', handleWakeUpOrFocus);
             window.removeEventListener('online', handleWakeUpOrFocus);

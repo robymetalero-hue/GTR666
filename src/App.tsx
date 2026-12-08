@@ -95,39 +95,36 @@ interface AnimatedMenuIconProps {
 const AnimatedMenuIcon = ({ Icon, targetView, isActive }: AnimatedMenuIconProps) => {
     if (!isActive) {
         return (
-            <div className="transition-transform duration-200 flex items-center justify-center shrink-0 group-hover:scale-110">
+            <div className="transition-transform duration-150 ease-out flex items-center justify-center shrink-0 group-hover:scale-110">
                 <Icon size={16} />
             </div>
         );
     }
 
-    let animate: any = {};
-    let transition: any = { duration: 1.8, repeat: Infinity, ease: "easeInOut" };
+    let animate: any = { scale: [1, 1.09, 1] };
+    let transition: any = { duration: 2.2, repeat: Infinity, ease: [0.45, 0, 0.55, 1] };
 
     if (targetView === 'inicio') {
-        animate = { y: [0, -3, 0], scale: [1, 1.12, 1] };
+        animate = { y: [0, -2, 0], scale: [1, 1.08, 1] };
     } else if (targetView === 'pos') {
-        animate = { x: [0, 3, -3, 0], scale: [1, 1.12, 1] };
+        animate = { rotate: [0, -6, 4, 0], scale: [1, 1.09, 1] };
     } else if (targetView === 'ventas_pendientes') {
-        animate = { rotate: [0, -15, 15, 0], scale: [1, 1.1, 1] };
+        animate = { rotate: [0, -10, 10, 0] };
     } else if (targetView === 'historial_ventas') {
-        animate = { y: [0, -2.5, 1.5, 0] };
+        animate = { y: [0, -2, 0] };
     } else if (targetView === 'cuentas_por_cobrar') {
-        animate = { x: [-3, 3, -3] };
-    } else if (targetView === 'productos' || targetView === 'inventario') {
-        animate = { scale: [1, 1.15, 1] };
+        animate = { y: [0, -1.5, 0], scale: [1, 1.07, 1] };
     } else if (targetView === 'configuraciones') {
-        animate = { rotate: [0, 360] };
-        transition = { duration: 4, repeat: Infinity, ease: "linear" };
-    } else {
-        animate = { scale: [1, 1.12, 1] };
+        animate = { rotate: [0, 90, 180] };
+        transition = { duration: 6, repeat: Infinity, ease: "easeInOut" };
     }
 
     return (
         <motion.div
+            initial={{ scale: 0.9 }}
             animate={animate}
             transition={transition}
-            className="transition-colors duration-300 flex items-center justify-center shrink-0"
+            className="transition-colors duration-200 flex items-center justify-center shrink-0"
         >
             <Icon size={16} />
         </motion.div>
@@ -563,7 +560,9 @@ function AppLayout() {
                         signal: controller.signal
                     });
                     clearTimeout(tId);
-                    return r.ok;
+                    if (!r.ok) return false;
+                    const data = await r.json().catch(() => null);
+                    return !data || data.cloudConnected !== false;
                 } catch (e) {
                     clearTimeout(tId);
                     return false;
@@ -935,18 +934,18 @@ function AppLayout() {
                                 setDarkMode(true);
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                theme === 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800'
+                                theme === 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                             }`}
                         >
                             {theme === 'rgb' && (
                                 <motion.div
                                     layoutId="theme-active-pill"
-                                    className="absolute inset-0 bg-gradient-to-r from-pink-500 via-purple-600 to-indigo-550 shadow-sm border border-pink-500 rounded-xl"
-                                    transition={{ type: "spring", stiffness: 350, damping: 25 }}
+                                    className="absolute inset-0 rounded-xl gamer-rgb-glow"
+                                    transition={{ type: "spring", stiffness: 380, damping: 28 }}
                                 />
                             )}
-                            <Sparkles size={11} className="relative z-10 text-pink-400 animate-pulse animate-bounce" />
-                            <span className="relative z-10 font-black tracking-widest text-shadow shadow-pink-500/50">Modo RGB</span>
+                            <Sparkles size={11} className={`relative z-10 ${theme === 'rgb' ? 'text-white animate-pulse' : 'text-pink-400'}`} />
+                            <span className="relative z-10 font-black tracking-widest">Modo RGB</span>
                         </button>
                     </div>
                 </div>
@@ -1312,13 +1311,13 @@ function AppLayout() {
                             onClick={() => setMobileSidebarOpen(false)}
                         />
                         
-                        {/* Dropdown panel sliding downwards nicely starting from the top header */}
+                        {/* Dropdown panel sliding downwards smoothly using compositor-only properties */}
                         <motion.div 
                             key="dropdown-panel"
-                            initial={{ opacity: 0, y: -40, height: 0 }}
-                            animate={{ opacity: 1, y: 0, height: "auto" }}
-                            exit={{ opacity: 0, y: -40, height: 0 }}
-                            transition={{ type: "spring", stiffness: 350, damping: 28 }}
+                            initial={{ opacity: 0, y: -16, scale: 0.98 }}
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={{ opacity: 0, y: -12, scale: 0.98 }}
+                            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
                             className="fixed top-12 sm:top-14 left-0 right-0 z-40 bg-white dark:bg-[#0c111e]/98 border-b border-slate-200 dark:border-slate-850/90 shadow-2xl overflow-hidden md:hidden"
                         >
                             <motion.div 
@@ -1641,10 +1640,10 @@ function AppLayout() {
                     <AnimatePresence mode="wait">
                         <motion.div
                             key={view}
-                            initial={{ opacity: 0, y: 15 }}
+                            initial={{ opacity: 0, y: 8 }}
                             animate={{ opacity: 1, y: 0 }}
-                            exit={{ opacity: 0, y: -15 }}
-                            transition={{ duration: 0.3, ease: "easeOut" }}
+                            exit={{ opacity: 0, y: -6 }}
+                            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
                             className={`h-full w-full ${view === 'pos' ? 'overflow-hidden' : 'overflow-y-auto'}`}
                         >
                             <React.Suspense fallback={<LoadingViewFallback />}>

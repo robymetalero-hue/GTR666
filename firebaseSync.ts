@@ -66,6 +66,7 @@ import {
   validateFirestoreWriteOperation, 
   validateRemoteFirestoreDocument,
   confirmFirestoreWriteInLedger,
+  markFirestoreWriteRolledBackInLedger,
   SYSTEM_SYNC_USER,
   type UserContext 
 } from './firestoreIntegrityMiddleware.ts';
@@ -129,11 +130,35 @@ export const firestore = firestoreInstance;
 let authDisabledUntil = 0;
 let authAuthenticated = false;
 let authPromise: Promise<void> | null = null;
+let lastCloudCommitLatencyMs: number | null = null;
+let lastCloudCommitAt: string | null = null;
+let lastCloudError: string | null = null;
+let sandboxSimulatedCloudFailureCount = 0;
 
-export async function ensureServerAuth() {
+export function setSandboxCloudFailureForTest(count: number) {
+  sandboxSimulatedCloudFailureCount = Math.max(0, Math.floor(Number(count) || 0));
+}
+
+export function getCloudConnectionStatus() {
+  return {
+    firestoreInitialized: Boolean(app && firestore),
+    authAuthenticated,
+    quotaExceeded: checkQuota(),
+    cloudConnected: Boolean(app && firestore && !checkQuota() && Date.now() >= authDisabledUntil),
+    lastCloudLatencyMs: lastCloudCommitLatencyMs,
+    lastCloudCommitAt,
+    lastCloudError
+  };
+}
+
+export async function ensureServerAuth(forceRetry: boolean = false) {
   if (!app || !firestore) return;
   if (authAuthenticated) return;
-  if (Date.now() < authDisabledUntil) return;
+  if (forceRetry) {
+    authDisabledUntil = 0;
+  } else if (Date.now() < authDisabledUntil) {
+    return;
+  }
 
   const envEmail = String(process.env.FIREBASE_SYNC_EMAIL || '').trim();
   const envPassword = String(process.env.FIREBASE_SYNC_PASSWORD || '').trim();
@@ -149,6 +174,7 @@ export async function ensureServerAuth() {
           const auth = getAuth(app);
           await signInWithEmailAndPassword(auth, email, password);
           authAuthenticated = true;
+          lastCloudError = null;
         } catch (err: any) {
           const code = String(err?.code || '');
           if (!envEmail && (code === 'auth/user-not-found' || code === 'auth/invalid-credential')) {
@@ -156,10 +182,14 @@ export async function ensureServerAuth() {
               const auth = getAuth(app);
               await createUserWithEmailAndPassword(auth, email, password);
               authAuthenticated = true;
+              lastCloudError = null;
               return;
             } catch (_) {}
           }
-          authDisabledUntil = Date.now() + (5 * 60 * 1000);
+          lastCloudError = err?.message || code || 'auth_failed';
+          // Short cooldown for transient network failures so recovery is immediate when internet returns
+          const isNetwork = code.includes('network') || code.includes('timeout') || code.includes('unavailable');
+          authDisabledUntil = Date.now() + (isNetwork ? 3000 : 60 * 1000);
         }
       })();
       await Promise.race([authTask, authTimeout]);
@@ -168,6 +198,25 @@ export async function ensureServerAuth() {
     });
   }
   return authPromise;
+}
+
+export async function ensureCloudReadyForAtomicWrite(): Promise<void> {
+  if (!app || !firestore) {
+    const err: any = new Error('Sin conexión con Google Cloud Firestore. Operación bloqueada hasta restablecer el enlace en la nube.');
+    err.statusCode = 503;
+    throw err;
+  }
+  if (checkQuota()) {
+    const err: any = new Error('Cuota de Cloud Firestore excedida temporalmente. Operación bloqueada para evitar desincronización.');
+    err.statusCode = 503;
+    throw err;
+  }
+  await ensureServerAuth(true);
+  if (!authAuthenticated) {
+    const err: any = new Error('Sin conexión activa autenticada con Google Cloud Firestore. Verifica tu internet e intenta nuevamente.');
+    err.statusCode = 503;
+    throw err;
+  }
 }
 
 export const SYNC_TABLES = [
@@ -365,11 +414,232 @@ export function getSyncDeduplicationStats() {
   };
 }
 
-let syncMutexChain: Promise<any> = Promise.resolve();
-export function enqueueSyncTask<T>(taskFn: () => Promise<T>): Promise<T> {
-  const next = syncMutexChain.then(() => taskFn(), () => taskFn());
-  syncMutexChain = next.catch(() => {});
+const mutexByEnv: Record<'prod' | 'sandbox', Promise<any>> = {
+  prod: Promise.resolve(),
+  sandbox: Promise.resolve()
+};
+
+export function runWithCloudWriteLock<T>(taskFn: () => Promise<T>): Promise<T> {
+  const isSandboxCtx = isCurrentContextSandbox();
+  const envKey: 'prod' | 'sandbox' = isSandboxCtx ? 'sandbox' : 'prod';
+  const runTask = () => dbAsyncLocalStorage.run({ isSandbox: isSandboxCtx }, taskFn);
+  const next = mutexByEnv[envKey].then(runTask, runTask);
+  mutexByEnv[envKey] = next.catch(() => {});
   return next;
+}
+
+export function enqueueSyncTask<T>(taskFn: () => Promise<T>): Promise<T> {
+  return runWithCloudWriteLock(taskFn);
+}
+
+export interface AtomicCommitOptions {
+  userContext?: UserContext;
+  deleteMap?: Record<string, (string | number)[]>;
+  inlineDocs?: Record<string, any[]>;
+}
+
+/**
+ * Commits an entire multi-table mutation synchronously and atomically to Cloud Firestore.
+ * Retries transient network errors briefly, confirms the ledger on success, and throws 503 on failure
+ * so the caller deterministically rolls back SQLite with zero partial/ghost writes.
+ */
+export async function commitAtomicFirestoreSyncMap(
+  syncMap: Record<string, (string | number)[]>,
+  options: AtomicCommitOptions = {}
+): Promise<{ committedOps: number; latencyMs: number }> {
+  const isSandboxCtx = isCurrentContextSandbox();
+  return dbAsyncLocalStorage.run({ isSandbox: isSandboxCtx }, async () => {
+    await ensureCloudReadyForAtomicWrite();
+    assertEnvironmentDatabaseIsolation(isSandboxCtx, getCollectionName('products'));
+
+    const userCtx = options.userContext;
+    const ops: Array<{
+      type: 'set' | 'delete';
+      table: string;
+      colName: string;
+      docId: string;
+      payload?: any;
+      txHash: string;
+      digest?: string;
+      cacheKey?: string;
+    }> = [];
+
+    // 1. Gather SQLite row upserts from syncMap
+    for (const [table, rawIds] of Object.entries(syncMap || {})) {
+      if (!Array.isArray(rawIds) || rawIds.length === 0) continue;
+      const isSettings = table === 'settings';
+      const uniqueIds = Array.from(new Set(rawIds.filter(v => v !== undefined && v !== null).map(String)));
+      if (uniqueIds.length === 0) continue;
+
+      const filteredIds = isSettings
+        ? uniqueIds.filter(k => !SENSITIVE_SETTINGS_KEYS.has(k))
+        : uniqueIds;
+      if (filteredIds.length === 0) continue;
+
+      const placeholders = filteredIds.map(() => '?').join(', ');
+      const rows = (isSettings
+        ? db.prepare(`SELECT * FROM settings WHERE key IN (${placeholders})`).all(...filteredIds)
+        : db.prepare(`SELECT * FROM ${table} WHERE id IN (${placeholders})`).all(...filteredIds)) as any[];
+
+      for (const row of rows) {
+        const docId = isSettings ? String(row.key) : String(row.id);
+        const cleanData: any = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (v !== undefined) cleanData[k] = v;
+        }
+        if (isSettings && !cleanData.updated_at) {
+          cleanData.updated_at = new Date().toISOString();
+        }
+        const validation = validateFirestoreWriteOperation(table, docId, 'CREATE', cleanData, userCtx);
+        const digest = computeCanonicalRecordDigest(table, cleanData);
+        ops.push({
+          type: 'set',
+          table,
+          colName: getCollectionName(table),
+          docId,
+          payload: validation.enrichedPayload,
+          txHash: validation.txHash,
+          digest,
+          cacheKey: `${getCollectionName(table)}:${docId}`
+        });
+      }
+    }
+
+    // 2. Gather inline docs (e.g. staged system_audit_logs)
+    for (const [table, docsList] of Object.entries(options.inlineDocs || {})) {
+      if (!Array.isArray(docsList) || docsList.length === 0) continue;
+      for (const row of docsList) {
+        if (!row) continue;
+        const docId = table === 'settings' ? String(row.key) : String(row.id);
+        const cleanData: any = {};
+        for (const [k, v] of Object.entries(row)) {
+          if (v !== undefined) cleanData[k] = v;
+        }
+        const validation = validateFirestoreWriteOperation(table, docId, 'CREATE', cleanData, userCtx);
+        const digest = computeCanonicalRecordDigest(table, cleanData);
+        ops.push({
+          type: 'set',
+          table,
+          colName: getCollectionName(table),
+          docId,
+          payload: validation.enrichedPayload,
+          txHash: validation.txHash,
+          digest,
+          cacheKey: `${getCollectionName(table)}:${docId}`
+        });
+      }
+    }
+
+    // 3. Gather explicit deletions
+    for (const [table, rawIds] of Object.entries(options.deleteMap || {})) {
+      if (!Array.isArray(rawIds) || rawIds.length === 0) continue;
+      const uniqueIds = Array.from(new Set(rawIds.filter(v => v !== undefined && v !== null).map(String)));
+      for (const docId of uniqueIds) {
+        const validation = validateFirestoreWriteOperation(table, docId, 'DELETE', undefined, userCtx);
+        ops.push({
+          type: 'delete',
+          table,
+          colName: getCollectionName(table),
+          docId,
+          txHash: validation.txHash,
+          cacheKey: `${getCollectionName(table)}:${docId}`
+        });
+      }
+    }
+
+    if (ops.length === 0) {
+      return { committedOps: 0, latencyMs: 0 };
+    }
+
+    const txHashes = ops.map(o => o.txHash).filter(Boolean);
+    const commitChunk = async (chunk: typeof ops) => {
+      if (isSandboxCtx && sandboxSimulatedCloudFailureCount > 0) {
+        sandboxSimulatedCloudFailureCount--;
+        const simErr: any = new Error('[Sandbox Test Fault] Simulated Cloud Firestore network failure (unavailable).');
+        simErr.code = 'unavailable';
+        throw simErr;
+      }
+      const batch = writeBatch(firestore);
+      for (const op of chunk) {
+        const ref = doc(firestore, op.colName, op.docId);
+        if (op.type === 'delete') {
+          batch.delete(ref);
+        } else {
+          batch.set(ref, op.payload);
+        }
+      }
+      await batch.commit();
+    };
+
+    const isTransientErr = (err: any): boolean => {
+      const code = String(err?.code || '').toLowerCase();
+      const msg = String(err?.message || '').toLowerCase();
+      return (
+        code.includes('unavailable') ||
+        code.includes('deadline') ||
+        code.includes('aborted') ||
+        code.includes('internal') ||
+        msg.includes('unavailable') ||
+        msg.includes('network') ||
+        msg.includes('timeout') ||
+        msg.includes('etimedout') ||
+        msg.includes('econnreset')
+      );
+    };
+
+    const startMs = Date.now();
+    try {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+        const chunk = ops.slice(i, i + CHUNK_SIZE);
+        const delays = [300, 800];
+        let attempt = 0;
+        while (true) {
+          try {
+            await commitChunk(chunk);
+            break;
+          } catch (commitErr: any) {
+            // Do not waste retry wait on deliberate sandbox simulation if only 1 failure was requested? Actually retrying once proves retry resilience; if sandboxSimulatedCloudFailureCount is set high (e.g. 5) retries exhaust deterministically.
+            if (attempt < delays.length && isTransientErr(commitErr)) {
+              await new Promise((r) => setTimeout(r, delays[attempt]));
+              attempt++;
+              continue;
+            }
+            throw commitErr;
+          }
+        }
+      }
+
+      const latencyMs = Date.now() - startMs;
+      lastCloudCommitLatencyMs = latencyMs;
+      lastCloudCommitAt = new Date().toISOString();
+      lastCloudError = null;
+
+      confirmFirestoreWriteInLedger(txHashes);
+      for (const op of ops) {
+        if (op.cacheKey) {
+          if (op.type === 'delete') {
+            lastSyncedDigestCache.delete(op.cacheKey);
+          } else if (op.digest) {
+            lastSyncedDigestCache.set(op.cacheKey, op.digest);
+            syncDeduplicationStats.pushedCount++;
+          }
+        }
+      }
+
+      return { committedOps: ops.length, latencyMs };
+    } catch (err: any) {
+      markFirestoreWriteRolledBackInLedger(txHashes);
+      lastCloudError = err?.message || String(err);
+      handleSyncError(err, '[Atomic Cloud Commit Failed]');
+      const cloudErr: any = new Error(
+        `Sin confirmación de Google Cloud Firestore (${err?.message || 'Error de red'}). Operación revertida íntegramente.`
+      );
+      cloudErr.statusCode = 503;
+      cloudErr.cause = err;
+      throw cloudErr;
+    }
+  });
 }
 
 /**
@@ -889,7 +1159,7 @@ export async function pushAllLocalToFirestore() {
 export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
   const isSandboxCtx = isCurrentContextSandbox();
   const envKey: 'prod' | 'sandbox' = isSandboxCtx ? 'sandbox' : 'prod';
-  return dbAsyncLocalStorage.run({ isSandbox: isSandboxCtx }, async () => {
+  return runWithCloudWriteLock(async () => {
     if (!firestore || checkQuota()) {
       return;
     }
@@ -967,7 +1237,13 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
       SYNC_TABLES.map(async (table) => {
         try {
           let snapshot;
-          if (table === 'firestore_transaction_ledger' || table === 'system_audit_logs') {
+          if (table === 'firestore_transaction_ledger') {
+            try {
+              snapshot = await getDocs(query(collection(firestore, getCollectionName(table)), orderBy('_tx_timestamp', 'desc'), limit(250)));
+            } catch (_) {
+              snapshot = await getDocs(query(collection(firestore, getCollectionName(table)), limit(200)));
+            }
+          } else if (table === 'system_audit_logs') {
             try {
               snapshot = await getDocs(query(collection(firestore, getCollectionName(table)), orderBy('id', 'desc'), limit(250)));
             } catch (_) {
@@ -1211,6 +1487,19 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
             } catch (_) {}
           }
 
+          // Pre-capture local verified clients / pending_sales / accounts_receivable rows so monotonic guard protects newer local records even under forceOverwrite
+          const localGenericRowsMap = new Map<string, any>();
+          if (['clients', 'accounts_receivable', 'pending_sales'].includes(table)) {
+            try {
+              const currRows = db.prepare(`SELECT * FROM ${table}`).all() as any[];
+              for (const r of currRows) {
+                if (r.id !== undefined) {
+                  localGenericRowsMap.set(String(r.id), r);
+                }
+              }
+            } catch (_) {}
+          }
+
           // Pre-capture locally settled cash_movements and settled sale_ids so a remote 'pendiente' status never resurrects an already-settled movement
           const localSettledMovementIds = new Set<number>();
           const localSettledSaleIds = new Set<number>();
@@ -1314,9 +1603,8 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                 const localUpdated = parseNormalizedTimestampMs(localUpdatedStr);
                 const remoteUpdated = parseNormalizedTimestampMs(data.updated_at);
 
-                // PILAR 4: Strict Cloud-Authority & Chronological Truth
-                // Only preserve local product fields if this is NOT a forced cloud overwrite AND local was genuinely modified more recently than remoteUpdated
-                if (!forceOverwrite && localProd && localUpdated > 0 && remoteUpdated > 0 && localUpdated > remoteUpdated) {
+                // Monotonic Chronological Guard: an older remote doc NEVER overwrites a newer local record, even under forceOverwrite
+                if (localProd && localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated)) {
                   data.name = localProd.name;
                   data.category = localProd.category;
                   data.sku = localProd.sku;
@@ -1336,6 +1624,21 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
               } catch (e: any) {
                 console.warn('[Sync Stock] Error preserving product stock:', e.message);
               }
+            }
+
+            if (['clients', 'accounts_receivable', 'pending_sales'].includes(table) && data.id !== undefined) {
+              try {
+                const localRow = localGenericRowsMap.get(String(data.id));
+                if (localRow) {
+                  const localTs = parseNormalizedTimestampMs(localRow.updated_at || localRow.created_at);
+                  const remoteTs = parseNormalizedTimestampMs(data.updated_at || data.created_at);
+                  if (localTs > 0 && (remoteTs === 0 || localTs > remoteTs)) {
+                    for (const [lk, lv] of Object.entries(localRow)) {
+                      if (lv !== undefined) (data as any)[lk] = lv;
+                    }
+                  }
+                }
+              } catch (_) {}
             }
 
             if (table === 'cash_accounts' && data.seller_id !== undefined) {
@@ -1368,7 +1671,7 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;
-                } else if (localUpdated > remoteUpdated && localBal !== undefined && !isNaN(localBal)) {
+                } else if (localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated) && localBal !== undefined && !isNaN(localBal)) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;

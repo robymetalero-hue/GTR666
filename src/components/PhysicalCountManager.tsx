@@ -229,66 +229,30 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
     return headers;
   };
 
-  // Espera silenciosa de 45s en memoria RAM sin caché local (0 lecturas extra en Firestore)
-  const fetchWithLiveGrace = async (
+  // Ejecución en vivo 100% en línea contra servidor y Cloud Firestore (sin esperas diferidas de 45s)
+  const fetchWithLiveOnline = async (
     url: string,
     init: RequestInit,
     shouldAbort?: () => boolean
   ): Promise<Response> => {
-    const graceDeadline = Date.now() + 45000;
-    let attempt = 0;
-    let lastErr: any = null;
-
-    while (Date.now() < graceDeadline) {
-      if (shouldAbort?.()) {
-        throw new Error('SUPERSEDED');
-      }
-      if (attempt > 0) {
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(() => {
-            window.removeEventListener('online', onWake);
-            window.removeEventListener('gtr-grace-sync-now', onWake);
-            resolve();
-          }, 2000);
-          const onWake = () => {
-            clearTimeout(t);
-            window.removeEventListener('online', onWake);
-            window.removeEventListener('gtr-grace-sync-now', onWake);
-            resolve();
-          };
-          window.addEventListener('online', onWake, { once: true });
-          window.addEventListener('gtr-grace-sync-now', onWake, { once: true });
-        });
-      }
-      if (shouldAbort?.()) {
-        throw new Error('SUPERSEDED');
-      }
-      attempt++;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        lastErr = new Error('Esperando reconexión dentro de la ventana de 45s');
-        continue;
-      }
-
-      const controller = new AbortController();
-      const reqTimeout = setTimeout(() => controller.abort(), 8000);
-      try {
-        const res = await fetch(url, {
-          ...init,
-          signal: controller.signal
-        });
-        clearTimeout(reqTimeout);
-        if (res.status === 502 || res.status === 503 || res.status === 504) {
-          lastErr = new Error(`HTTP ${res.status}`);
-          continue;
-        }
-        return res;
-      } catch (err) {
-        clearTimeout(reqTimeout);
-        lastErr = err;
-      }
+    if (shouldAbort?.()) {
+      throw new Error('SUPERSEDED');
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      throw new Error('Sin conexión a internet.');
     }
 
-    throw lastErr || new Error('Tiempo de espera de 45s agotado');
+    const controller = new AbortController();
+    const reqTimeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: controller.signal
+      });
+      return res;
+    } finally {
+      clearTimeout(reqTimeout);
+    }
   };
 
   const fetchActiveSession = async () => {
@@ -416,8 +380,8 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
       showNotification?.(msg, "error");
       return;
     }
-    if (isOffline && typeof navigator !== 'undefined' && !navigator.onLine) {
-      const msg = "⚠️ Sin conexión al servidor (pasaron 45s de espera): Reconéctate para iniciar el conteo en vivo.";
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      const msg = "⚠️ Se requiere conexión activa en línea con Cloud Firestore para iniciar el control físico.";
       setSessionError(msg);
       showNotification?.(msg, "error");
       return;
@@ -442,7 +406,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         clientOperationId: startSessionOpIdRef.current
       };
 
-      const res = await fetchWithLiveGrace('/api/inventory-counts', {
+      const res = await fetchWithLiveOnline('/api/inventory-counts', {
         method: 'POST',
         headers: buildCountHeaders(true),
         body: JSON.stringify(payload)
@@ -474,7 +438,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
             setIsLoading(true);
             try {
               const forceOpId = `count_force_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-              const retryRes = await fetchWithLiveGrace('/api/inventory-counts', {
+              const retryRes = await fetchWithLiveOnline('/api/inventory-counts', {
                 method: 'POST',
                 headers: buildCountHeaders(true),
                 body: JSON.stringify({ ...payload, force_new: true, clientOperationId: forceOpId })
@@ -490,8 +454,8 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
                 showNotification?.(errData.error || "No se pudo iniciar la sesión.", "error");
               }
             } catch {
-              setSessionError("Error de conexión al reemplazar la sesión anterior.");
-              showNotification?.("Error de conexión al reemplazar la sesión anterior.", "error");
+              setSessionError("Error de conexión con Cloud Firestore al reemplazar la sesión anterior.");
+              showNotification?.("Error de conexión con Cloud Firestore al reemplazar la sesión anterior.", "error");
             } finally {
               setIsLoading(false);
             }
@@ -514,7 +478,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
       }
     } catch (err) {
       console.error(err);
-      const netMsg = "⚠️ No se pudo conectar con el servidor tras 45s de espera. Intenta nuevamente al recuperar señal.";
+      const netMsg = "⚠️ Sin conexión activa con el servidor o Cloud Firestore. Verifica tu internet para iniciar el control físico.";
       setSessionError(netMsg);
       showNotification?.(netMsg, "error");
     } finally {
@@ -540,7 +504,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
     const syncPromise = (async (): Promise<boolean> => {
       setPendingSyncCount(c => c + 1);
       try {
-        const res = await fetchWithLiveGrace(
+        const res = await fetchWithLiveOnline(
           `/api/inventory-counts/${queued.sessionId}/items/${itemId}`,
           {
             method: 'PUT',
@@ -560,8 +524,12 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
             setUnsyncedItemIds(prev => prev.filter(id => id !== itemId));
             return true;
           } else {
+            const errBody = await res.json().catch(() => null);
             setUnsyncedItemIds(prev => prev.includes(itemId) ? prev : [...prev, itemId]);
             setSessionItems(prev => prev.map(it => it.id === itemId ? { ...it, is_checked: 0, status: 'pendiente' } : it));
+            if (errBody?.error) {
+              showNotification?.(`⚠️ ${errBody.error}`, "error");
+            }
             return false;
           }
         }
@@ -570,10 +538,10 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         if (err?.message === 'SUPERSEDED' || itemSeqRef.current[itemId] !== seq) {
           return true;
         }
-        console.error("Network error while updating count item after 45s grace:", err);
+        console.error("Online sync error while updating count item:", err);
         setUnsyncedItemIds(prev => prev.includes(itemId) ? prev : [...prev, itemId]);
         setSessionItems(prev => prev.map(it => it.id === itemId ? { ...it, is_checked: 0, status: 'pendiente' } : it));
-        showNotification?.("⚠️ No se pudo confirmar el conteo del artículo tras 45s sin señal. Vuelve a marcarlo cuando regrese el internet.", "error");
+        showNotification?.("⚠️ No se pudo guardar el conteo del artículo en línea con Cloud Firestore. Verifica tu conexión.", "error");
         return false;
       } finally {
         setPendingSyncCount(c => Math.max(0, c - 1));
@@ -692,7 +660,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         dispatchItemSync(Number(queuedItemId));
       }
 
-      // 2. Esperar a que todos los ítems en vuelo terminen de confirmarse con el servidor (hasta 45s de gracia)
+      // 2. Esperar a que todos los ítems en vuelo terminen de confirmarse en vivo con el servidor y Cloud Firestore
       if (inFlightItemsRef.current.size > 0) {
         const syncResults = await Promise.all(Array.from(inFlightItemsRef.current.values()));
         if (syncResults.some(ok => !ok)) {
@@ -710,7 +678,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         completeSessionOpIdRef.current = `count_complete_${activeSession.id}_${Date.now()}`;
       }
 
-      const res = await fetchWithLiveGrace(`/api/inventory-counts/${activeSession.id}/status`, {
+      const res = await fetchWithLiveOnline(`/api/inventory-counts/${activeSession.id}/status`, {
         method: 'PUT',
         headers: buildCountHeaders(true),
         body: JSON.stringify({ 
@@ -748,7 +716,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
       }
     } catch (err) {
       console.error(err);
-      showNotification?.("⚠️ Error de conexión tras 45s de espera al enviar el reporte. Tus conteos siguen en pantalla.", "error");
+      showNotification?.("⚠️ Sin conexión activa con Cloud Firestore al enviar el reporte. Tus conteos siguen en pantalla.", "error");
     } finally {
       setIsLoading(false);
     }
@@ -756,8 +724,8 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
 
   const handleCompleteSession = async () => {
     if (!activeSession) return;
-    if (isOffline && typeof navigator !== 'undefined' && !navigator.onLine) {
-      showNotification?.("⚠️ Sin conexión al servidor (pasaron 45s de espera): Reconéctate para enviar el conteo físico en vivo.", "error");
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      showNotification?.("⚠️ Se requiere conexión activa en línea con Cloud Firestore para enviar el conteo físico.", "error");
       return;
     }
 
@@ -797,7 +765,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
       if (!approveSessionOpIdRef.current) {
         approveSessionOpIdRef.current = `count_approve_${activeSession.id}_${Date.now()}`;
       }
-      const res = await fetchWithLiveGrace(`/api/inventory-counts/${activeSession.id}/approve`, {
+      const res = await fetchWithLiveOnline(`/api/inventory-counts/${activeSession.id}/approve`, {
         method: 'POST',
         headers: buildCountHeaders(true),
         body: JSON.stringify({
@@ -860,7 +828,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         setConfirmDialog(null);
         setIsLoading(true);
         try {
-          const res = await fetchWithLiveGrace(`/api/inventory-counts/${activeSession.id}/recount`, {
+          const res = await fetchWithLiveOnline(`/api/inventory-counts/${activeSession.id}/recount`, {
             method: 'POST',
             headers: buildCountHeaders(true),
             body: JSON.stringify({
@@ -910,7 +878,7 @@ export default function PhysicalCountManager({ onClose, externalViewMode, embedd
         setConfirmDialog(null);
         setIsLoading(true);
         try {
-          const res = await fetchWithLiveGrace(`/api/inventory-counts/${activeSession.id}/status`, {
+          const res = await fetchWithLiveOnline(`/api/inventory-counts/${activeSession.id}/status`, {
             method: 'PUT',
             headers: buildCountHeaders(true),
             body: JSON.stringify({

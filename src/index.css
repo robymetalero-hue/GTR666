@@ -302,19 +302,40 @@ html.dark.theme-rgb,
 /* Primary Action / Checkout CTA with AI Studio luminous animated RGB border */
 .gamer-rgb-glow {
   border: 2px solid transparent !important;
-  background-image: var(--rgb-primary-fill, linear-gradient(135deg, #2563eb, #4f46e5, #7c3aed)), var(--rgb-gradient, linear-gradient(135deg, #4285F4, #8B5CF6, #EC4899, #06B6D4, #3B82F6, #4285F4)) !important;
+  background-image: var(--rgb-primary-fill, linear-gradient(135deg, #2563eb, #4f46e5, #7c3aed)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 300% 300% !important;
-  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, ease-in-out) var(--rgb-direction, infinite) !important;
-  box-shadow: 0 4px var(--rgb-glow-radius, 14px) var(--rgb-glow-color, rgba(99, 102, 241, 0.28)) !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px var(--rgb-glow-radius, 14px) var(--rgb-glow-color, rgba(99, 102, 241, 0.28)) !important;
   color: #ffffff !important;
-  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease !important;
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
+  will-change: background-position, transform;
 }
 
 .gamer-rgb-glow:hover:not(:disabled) {
   transform: translateY(-1px) !important;
-  box-shadow: 0 6px var(--rgb-glow-hover-radius, 22px) var(--rgb-glow-hover-color, rgba(139, 92, 246, 0.48)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px var(--rgb-glow-hover-radius, 22px) var(--rgb-glow-hover-color, rgba(139, 92, 246, 0.48)) !important;
+}
+
+.gamer-rgb-glow:active:not(:disabled) {
+  transform: translateY(0) scale(0.985) !important;
+}
+
+/* Surface container with animated RGB border matching active light/dark surface */
+.gamer-rgb-border {
+  border: 1.5px solid transparent !important;
+  background-image: linear-gradient(var(--rgb-surface-card, #ffffff), var(--rgb-surface-card, #ffffff)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  background-size: 100% 100%, 300% 300% !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
+  box-shadow: 0 2px var(--rgb-glow-radius, 12px) var(--rgb-glow-color, rgba(99, 102, 241, 0.16));
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html.dark .gamer-rgb-border {
+  background-image: linear-gradient(var(--rgb-surface-card, #0c111e), var(--rgb-surface-card, #0c111e)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
 }
 
 /* 1. Cards, Panels & Modals in RGB Mode: Clean dark/light interior + animated AI Studio RGB border */
@@ -324,11 +345,11 @@ html.dark.theme-rgb,
 .theme-rgb section.bg-white[class*="border"],
 .theme-rgb aside[class*="border"] {
   border: 1.5px solid transparent !important;
-  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #4285F4, #8B5CF6, #EC4899, #06B6D4, #3B82F6, #4285F4)) !important;
+  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 300% 300% !important;
-  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, ease-in-out) var(--rgb-direction, infinite) !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
   box-shadow: 0 2px var(--rgb-glow-radius, 12px) var(--rgb-glow-color, rgba(99, 102, 241, 0.14));
 }
 
@@ -340,14 +361,14 @@ html.dark.theme-rgb,
 .theme-rgb button.bg-violet-600:not(:disabled),
 .theme-rgb button.gamer-rgb-glow:not(:disabled) {
   border: 1.5px solid transparent !important;
-  background-image: var(--rgb-primary-fill), var(--rgb-gradient, linear-gradient(135deg, #4285F4, #8B5CF6, #EC4899, #06B6D4, #3B82F6, #4285F4)) !important;
+  background-image: var(--rgb-primary-fill), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 300% 300% !important;
-  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, ease-in-out) var(--rgb-direction, infinite) !important;
-  box-shadow: 0 3px var(--rgb-glow-radius, 14px) var(--rgb-glow-color, rgba(99, 102, 241, 0.28)) !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 3px var(--rgb-glow-radius, 14px) var(--rgb-glow-color, rgba(99, 102, 241, 0.28)) !important;
   color: #ffffff !important;
-  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease !important;
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
 }
 
 .theme-rgb button.bg-indigo-600:hover:not(:disabled),
@@ -357,18 +378,18 @@ html.dark.theme-rgb,
 .theme-rgb button.bg-violet-600:hover:not(:disabled),
 .theme-rgb button.gamer-rgb-glow:hover:not(:disabled) {
   transform: translateY(-1px) !important;
-  box-shadow: 0 5px var(--rgb-glow-hover-radius, 22px) var(--rgb-glow-hover-color, rgba(139, 92, 246, 0.48)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 5px var(--rgb-glow-hover-radius, 22px) var(--rgb-glow-hover-color, rgba(139, 92, 246, 0.48)) !important;
 }
 
 /* 3. Secondary / Surface Bordered Buttons in RGB Mode: Clean surface + AI Studio animated RGB border */
 .theme-rgb button[class*="border"]:not(.bg-indigo-600):not(.bg-indigo-650):not(.bg-blue-600):not(.bg-emerald-600):not(.bg-violet-600):not(.bg-rose-600):not(.bg-amber-600):not(.gamer-rgb-glow):not(:disabled) {
   border: 1.5px solid transparent !important;
-  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #4285F4, #8B5CF6, #EC4899, #06B6D4, #3B82F6, #4285F4)) !important;
+  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 300% 300% !important;
-  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, ease-in-out) var(--rgb-direction, infinite) !important;
-  transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
 }
 
 .theme-rgb button[class*="border"]:not(.bg-indigo-600):not(.bg-indigo-650):not(.bg-blue-600):not(.bg-emerald-600):not(.bg-violet-600):not(.bg-rose-600):not(.bg-amber-600):not(.gamer-rgb-glow):hover:not(:disabled) {
@@ -380,11 +401,13 @@ html.dark.theme-rgb,
 .theme-rgb input:focus,
 .theme-rgb select:focus,
 .theme-rgb textarea:focus {
+  outline: none !important;
   border-color: transparent !important;
-  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #4285F4, #8B5CF6, #EC4899, #06B6D4, #3B82F6, #4285F4)) !important;
+  background-image: linear-gradient(var(--rgb-surface-card), var(--rgb-surface-card)), var(--rgb-gradient, linear-gradient(135deg, #3B82F6, #6366F1, #8B5CF6, #EC4899, #06B6D4, #8B5CF6, #3B82F6)) !important;
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 300% 300% !important;
+  animation: rgb-shift var(--rgb-speed, 14s) var(--rgb-ease, cubic-bezier(0.45, 0, 0.55, 1)) var(--rgb-direction, infinite) !important;
   box-shadow: 0 0 12px var(--rgb-glow-color, rgba(99, 102, 241, 0.25)) !important;
 }
 
@@ -400,6 +423,90 @@ html.dark.theme-rgb,
   animation: none !important;
 }
 
+/* ============================================================================
+   COMPOSITOR-ONLY UI ENTRANCE ANIMATIONS (MODALS, TOASTS, DRAWERS)
+   ============================================================================ */
+@keyframes gtr-enter {
+  from {
+    opacity: var(--gtr-enter-opacity, 1);
+    transform: translate3d(var(--gtr-enter-x, 0), var(--gtr-enter-y, 0), 0) scale(var(--gtr-enter-scale, 1));
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-fadeIn {
+  --gtr-enter-opacity: 0;
+  --gtr-enter-y: 6px;
+  animation: gtr-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-in {
+  --gtr-enter-opacity: 1;
+  --gtr-enter-scale: 1;
+  --gtr-enter-x: 0;
+  --gtr-enter-y: 0;
+  animation: gtr-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.fade-in {
+  --gtr-enter-opacity: 0;
+}
+
+.zoom-in-95 {
+  --gtr-enter-scale: 0.95;
+}
+
+.slide-in-from-top-1 {
+  --gtr-enter-y: -0.25rem;
+}
+
+.slide-in-from-top-1\.5 {
+  --gtr-enter-y: -0.375rem;
+}
+
+.slide-in-from-top-2 {
+  --gtr-enter-y: -0.5rem;
+}
+
+.slide-in-from-top-3 {
+  --gtr-enter-y: -0.75rem;
+}
+
+.slide-in-from-bottom-2 {
+  --gtr-enter-y: 0.5rem;
+}
+
+.slide-in-from-bottom-3 {
+  --gtr-enter-y: 0.75rem;
+}
+
+.slide-in-from-bottom-5 {
+  --gtr-enter-y: 1.25rem;
+}
+
+.slide-in-from-bottom-6 {
+  --gtr-enter-y: 1.5rem;
+}
+
+.slide-in-from-right-3 {
+  --gtr-enter-x: 0.75rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gamer-rgb-glow,
+  .gamer-rgb-border,
+  .theme-rgb *,
+  .animate-in,
+  .animate-fadeIn {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
 .text-slate-450 {
   color: #718096;
 }
@@ -407,6 +514,3 @@ html.dark.theme-rgb,
 .dark .text-slate-450 {
   color: #94a3b8;
 }
-
-
-

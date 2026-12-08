@@ -1002,8 +1002,8 @@ export default function POS() {
                 items,
                 clientOperationId: opId
             };
-            if (isOffline && typeof navigator !== 'undefined' && !navigator.onLine) {
-                showNotification("⚠️ Conexión a internet requerida: El período de espera de 45s expiró. Reconéctate a internet para guardar el pedido en vivo.", "error");
+            if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+                showNotification("⚠️ Conexión activa en línea requerida con Cloud Firestore para guardar pedidos. Tu carrito sigue intacto.", "error");
                 return;
             }
 
@@ -1014,58 +1014,18 @@ export default function POS() {
             };
             if (token) headers['Authorization'] = `Bearer ${token}`;
 
-            let res: Response | null = null;
-            let lastPendingErr: any = null;
-            const graceDeadline = Date.now() + 45000;
-            let attempt = 0;
-
-            while (Date.now() < graceDeadline) {
-                try {
-                    if (attempt > 0) {
-                        await new Promise<void>((resolve) => {
-                            const t = setTimeout(() => {
-                                window.removeEventListener('online', onSignalWake);
-                                window.removeEventListener('gtr-grace-sync-now', onSignalWake);
-                                resolve();
-                            }, 2000);
-                            const onSignalWake = () => {
-                                clearTimeout(t);
-                                window.removeEventListener('online', onSignalWake);
-                                window.removeEventListener('gtr-grace-sync-now', onSignalWake);
-                                resolve();
-                            };
-                            window.addEventListener('online', onSignalWake, { once: true });
-                            window.addEventListener('gtr-grace-sync-now', onSignalWake, { once: true });
-                        });
-                    }
-                    attempt++;
-                    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-                        lastPendingErr = new Error("Esperando reconexión dentro de la ventana de 45s");
-                        continue;
-                    }
-                    const controller = new AbortController();
-                    const reqTimeout = setTimeout(() => controller.abort(), 8000);
-                    try {
-                        res = await fetch('/api/pending-sales', {
-                            method: 'POST',
-                            headers,
-                            body: JSON.stringify(payload),
-                            signal: controller.signal
-                        });
-                        clearTimeout(reqTimeout);
-                        lastPendingErr = null;
-                        break;
-                    } catch (innerErr) {
-                        clearTimeout(reqTimeout);
-                        throw innerErr;
-                    }
-                } catch (fetchErr) {
-                    lastPendingErr = fetchErr;
-                }
-            }
-
-            if (!res) {
-                throw lastPendingErr || new Error("Network error");
+            const controller = new AbortController();
+            const reqTimeout = setTimeout(() => controller.abort(), 15000);
+            let res: Response;
+            try {
+                res = await fetch('/api/pending-sales', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
+                });
+            } finally {
+                clearTimeout(reqTimeout);
             }
             
             if (res.ok) {
@@ -1084,12 +1044,12 @@ export default function POS() {
                 const modeLabel = pendingOrderType === 'cotizacion' ? 'Cotización / Proforma' : pendingOrderType === 'reserva' ? 'Reserva en Mostrador' : 'Pedido para Envío';
                 showNotification(`📦 ¡${modeLabel} registrada con éxito en Ventas Pendientes!`, "success");
             } else {
-                const err = await res.json();
+                const err = await res.json().catch(() => ({ error: "No se pudo guardar" }));
                 showNotification("⚠️ Error: " + (err.error || "No se pudo guardar"), "error");
             }
         } catch (err: any) {
             console.error(err);
-            showNotification("⚠️ Error de conexión con el servidor tras 45s de espera. Tu carrito sigue intacto.", "error");
+            showNotification("⚠️ Sin conexión activa con el servidor o Cloud Firestore. Tu carrito sigue intacto.", "error");
         } finally {
             isSavingPendingRef.current = false;
             setIsSavingPending(false);
@@ -1769,8 +1729,8 @@ export default function POS() {
         setIsCheckoutProcessing(true);
 
         try {
-            if (isOffline && typeof navigator !== 'undefined' && !navigator.onLine) {
-                showNotification("⚠️ Sin conexión al servidor principal (pasaron 45s de espera): Reconéctate a internet para procesar la venta en vivo.", "error");
+            if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+                showNotification("⚠️ Conexión activa en línea requerida con Cloud Firestore para procesar ventas. Tu carrito sigue intacto.", "error");
                 return;
             }
 
@@ -1823,84 +1783,40 @@ export default function POS() {
                     saleHeaders['Authorization'] = `Bearer ${authToken}`;
                 }
 
-                // 45-Second Live Grace Synchronization with Idempotent clientOperationId (opId):
-                // Zero local phone cache is used. If a temporary micro-cut (< 45s) occurs when confirming a sale,
-                // keep trying live in memory every 2s (or immediately when signal returns) up to 45s
-                // using the exact same clientOperationId so processed_operations guarantees 0% duplicate records.
-                let res: Response | null = null;
-                let lastFetchErr: any = null;
-                const graceDeadline = Date.now() + 45000;
-                let attempt = 0;
-
-                while (Date.now() < graceDeadline) {
+                // Register client immediately online if provided
+                if (clientName.trim() && !clientId) {
                     try {
-                        if (attempt > 0) {
-                            await new Promise<void>((resolve) => {
-                                const t = setTimeout(() => {
-                                    window.removeEventListener('online', onSignalWake);
-                                    window.removeEventListener('gtr-grace-sync-now', onSignalWake);
-                                    resolve();
-                                }, 2000);
-                                const onSignalWake = () => {
-                                    clearTimeout(t);
-                                    window.removeEventListener('online', onSignalWake);
-                                    window.removeEventListener('gtr-grace-sync-now', onSignalWake);
-                                    resolve();
-                                };
-                                window.addEventListener('online', onSignalWake, { once: true });
-                                window.addEventListener('gtr-grace-sync-now', onSignalWake, { once: true });
-                            });
+                        const clientController = new AbortController();
+                        const clientTimeout = setTimeout(() => clientController.abort(), 8000);
+                        const clientRes = await fetch('/api/clients', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: clientName, phone: clientPhone }),
+                            signal: clientController.signal
+                        });
+                        clearTimeout(clientTimeout);
+                        if (clientRes.ok) {
+                            const clientData = await clientRes.json();
+                            clientId = clientData.id;
+                            salePayload.client_id = clientId;
                         }
-                        attempt++;
-                        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-                            lastFetchErr = new Error("Waiting for live connection within 45s grace window");
-                            continue;
-                        }
-
-                        // Register client details once live connection is confirmed inside grace loop
-                        if (clientName.trim() && !clientId) {
-                            try {
-                                const clientController = new AbortController();
-                                const clientTimeout = setTimeout(() => clientController.abort(), 5000);
-                                const clientRes = await fetch('/api/clients', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ name: clientName, phone: clientPhone }),
-                                    signal: clientController.signal
-                                });
-                                clearTimeout(clientTimeout);
-                                if (clientRes.ok) {
-                                    const clientData = await clientRes.json();
-                                    clientId = clientData.id;
-                                    salePayload.client_id = clientId;
-                                }
-                            } catch (e) {
-                                console.error("Client registration error:", e);
-                            }
-                        }
-
-                        const controller = new AbortController();
-                        const reqTimeout = setTimeout(() => controller.abort(), 8000);
-                        try {
-                            res = await fetch('/api/sales', {
-                                method: 'POST',
-                                headers: saleHeaders,
-                                body: JSON.stringify(salePayload),
-                                signal: controller.signal
-                            });
-                            clearTimeout(reqTimeout);
-                            lastFetchErr = null;
-                            break;
-                        } catch (innerErr) {
-                            clearTimeout(reqTimeout);
-                            throw innerErr;
-                        }
-                    } catch (fetchErr) {
-                        lastFetchErr = fetchErr;
+                    } catch (e) {
+                        console.error("Client registration error:", e);
                     }
                 }
-                if (!res) {
-                    throw lastFetchErr || new Error("Network error");
+
+                const controller = new AbortController();
+                const reqTimeout = setTimeout(() => controller.abort(), 15000);
+                let res: Response;
+                try {
+                    res = await fetch('/api/sales', {
+                        method: 'POST',
+                        headers: saleHeaders,
+                        body: JSON.stringify(salePayload),
+                        signal: controller.signal
+                    });
+                } finally {
+                    clearTimeout(reqTimeout);
                 }
                 if (res.ok) {
                     const data = await res.json();

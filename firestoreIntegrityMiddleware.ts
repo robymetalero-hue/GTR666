@@ -160,7 +160,9 @@ export function validateFirestoreWriteOperation(
         refStr === "CONCILIACION_LIBRO_MAYOR" ||
         refStr === "Auditoría Forense IA" ||
         refStr === "INCIDENT_399" ||
-        notesStr.includes("Conciliación forense automática")
+        refStr === "RECONCILIACION_AUTOMATICA" ||
+        notesStr.includes("Conciliación forense automática") ||
+        notesStr.includes("Conciliación automática del catálogo")
       ) {
         throw new Error(`[Firestore Integrity Firewall] Blocked forbidden automatic stock adjustment (${refStr}) on log #${idStr}.`);
       }
@@ -187,9 +189,9 @@ export function validateFirestoreWriteOperation(
     enrichedPayload = {
       ...payload,
       _tx_hash: txHash,
-      _tx_user_id: activeUser.userId,
-      _tx_user_name: activeUser.userName,
-      _tx_user_role: activeUser.userRole,
+      _tx_user_id: activeUser.userId ?? null,
+      _tx_user_name: activeUser.userName ?? "unknown",
+      _tx_user_role: activeUser.userRole ?? "guest",
       _tx_op: operation,
       _tx_timestamp: timestamp
     };
@@ -206,9 +208,9 @@ export function validateFirestoreWriteOperation(
       tableName,
       idStr,
       operation,
-      activeUser.userId,
-      activeUser.userName,
-      activeUser.userRole,
+      activeUser.userId ?? null,
+      activeUser.userName ?? "unknown",
+      activeUser.userRole ?? "guest",
       payloadChecksum,
       timestamp
     );
@@ -233,6 +235,26 @@ export function confirmFirestoreWriteInLedger(txHashes: string[]) {
     const stmt = db.prepare(`
       UPDATE firestore_transaction_ledger
       SET status = 'CONFIRMED_IN_CLOUD'
+      WHERE tx_hash = ? AND status IN ('PENDING_CLOUD_CONFIRMATION', 'PENDING')
+    `);
+    const tx = db.transaction((hashes: string[]) => {
+      for (const h of hashes) {
+        if (h) stmt.run(h);
+      }
+    });
+    tx(txHashes);
+  } catch (_) {}
+}
+
+/**
+ * Marks ledger entries as ROLLED_BACK_CLOUD_ERROR when atomic Firestore commit fails and SQLite rolled back.
+ */
+export function markFirestoreWriteRolledBackInLedger(txHashes: string[]) {
+  if (!txHashes || txHashes.length === 0) return;
+  try {
+    const stmt = db.prepare(`
+      UPDATE firestore_transaction_ledger
+      SET status = 'ROLLED_BACK_CLOUD_ERROR'
       WHERE tx_hash = ? AND status IN ('PENDING_CLOUD_CONFIRMATION', 'PENDING')
     `);
     const tx = db.transaction((hashes: string[]) => {

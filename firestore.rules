@@ -133,7 +133,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isAuthorizedSyncOrAdmin() || (isAuthenticated() && request.auth.uid == userId);
       allow create, update: if isAuthorizedSyncOrAdmin() && hasValidIntegrityEnvelope();
-      allow delete: if isAuthorizedSyncOrAdmin() && userId in ['1', '2', '7'];
+      allow delete: if isAuthorizedSyncOrAdmin() && !(userId in ['4', '5']);
     }
     match /sandbox_users/{userId} {
       allow read, write: if isAuthenticated();
@@ -214,7 +214,7 @@ service cloud.firestore {
           (isOperationalBusinessCollection(collectionName) && isAuthorizedSyncOrAdmin() && hasValidIntegrityEnvelope()) ||
           (isSandbox(collectionName) && isAuthenticated())
         ) && hasValidNumericInvariants(collectionName, docId);
-      allow delete: if (collectionName in ['pending_sales', 'pending_sale_items', 'pending_sale_payments', 'offline_pending_sales', 'cash_accounts', 'clients', 'accounts_receivable', 'credit_payments', 'inventory_counts', 'inventory_count_items'] && isAuthorizedSyncOrAdmin())
+      allow delete: if (collectionName in ['departments', 'pending_sales', 'pending_sale_items', 'pending_sale_payments', 'offline_pending_sales', 'cash_accounts', 'clients', 'accounts_receivable', 'credit_payments', 'inventory_counts', 'inventory_count_items'] && isAuthorizedSyncOrAdmin())
         || (isSandbox(collectionName) && isAuthenticated());
     }
   }
