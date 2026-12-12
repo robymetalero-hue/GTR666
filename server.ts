@@ -138,15 +138,7 @@ export function getSystemExchangeRate(): number {
     // 1. Authoritative check: The latest record in exchange_rate_audit represents explicit user action
     const auditRow = db.prepare("SELECT new_rate FROM exchange_rate_audit ORDER BY id DESC LIMIT 1").get() as any;
     if (auditRow && auditRow.new_rate && !isNaN(parseFloat(auditRow.new_rate)) && parseFloat(auditRow.new_rate) > 0) {
-      const val = parseFloat(auditRow.new_rate);
-      // Ensure settings table matches the audit trail
-      try {
-        const cur = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
-        if (!cur || parseFloat(cur.value) !== val) {
-          db.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('exchange_rate', ?, ?)").run(String(val), getBoliviaISOString());
-        }
-      } catch (_) {}
-      return val;
+      return parseFloat(auditRow.new_rate);
     }
 
     // 2. Fallback to settings table
@@ -254,14 +246,19 @@ async function startServer() {
       authHeader = `Bearer ${req.query.token.trim()}`;
     }
     let verifiedUser: any = null;
-    let authError = null;
+    let authError: string | null = null;
+    let dailySessionExpired = false;
     
     if (authHeader && typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
       if (token && token.trim() && token.trim() !== 'undefined' && token.trim() !== 'null') {
         try {
           const decoded = jwt.verify(token.trim(), JWT_SECRET) as any;
-          if (decoded && decoded.id) {
+          const todayBolivia = getBoliviaISOString().slice(0, 10);
+          if (decoded && decoded.sessionDate && String(decoded.sessionDate) !== todayBolivia) {
+            dailySessionExpired = true;
+            authError = 'Sesión diaria vencida a medianoche. Por favor, inicie sesión nuevamente.';
+          } else if (decoded && decoded.id) {
             // Dynamic Sync: Fetch latest permissions and role directly from database
             try {
               const freshUser = db.prepare('SELECT id, username, role, permissions, email FROM users WHERE id = ?').get(decoded.id) as any;
@@ -271,7 +268,8 @@ async function startServer() {
                   username: freshUser.username,
                   role: freshUser.role,
                   permissions: JSON.parse(freshUser.permissions || "{}"),
-                  email: freshUser.email
+                  email: freshUser.email,
+                  sessionDate: decoded.sessionDate || todayBolivia
                 };
               }
             } catch (dbErr: any) {
@@ -284,39 +282,28 @@ async function startServer() {
       }
     }
 
-    // Explicit list of public endpoints that do not require authentication
+    // Minimal pre-login public endpoints only (every business/catalog/config route stays closed)
     const publicPaths = [
       '/api/health',
-      '/api/environment/status',
       '/api/app-version',
-      '/api/catalog/version',
       '/api/auth/login',
-      '/api/auth/recover-password',
-      '/api/inventory-counts/lock-status',
-      '/api/offline-sales/count'
+      '/api/auth/recover-password'
     ];
 
-    const reqPathLower = String(req.path || '').toLowerCase();
+    const reqPathLower = String(req.path || '').toLowerCase().replace(/\/+$/, '') || '/';
     const reqUrlLower = String(req.originalUrl || req.url || '').toLowerCase();
 
     const isPublicRoute = 
       publicPaths.some(p => p.toLowerCase() === reqPathLower) ||
-      (req.method === 'GET' && (
-        reqPathLower === '/api/products' ||
-        reqPathLower === '/api/departments' ||
-        reqPathLower === '/api/categories' ||
-        reqPathLower === '/api/settings/exchange-rate' ||
-        reqPathLower === '/api/settings/kiosk' ||
-        reqPathLower === '/api/settings/receipt' ||
-        reqPathLower === '/api/settings/app-version' ||
-        reqPathLower === '/api/inventory-counts/lock-status' ||
-        reqPathLower === '/api/offline-sales/count'
-      ));
+      (req.method === 'GET' && reqPathLower === '/api/settings/kiosk');
     
     if (reqUrlLower.startsWith('/api') && !isPublicRoute) {
       if (!verifiedUser) {
         return res.status(401).json({ 
-          error: 'No autorizado. Se requiere iniciar sesión con credenciales válidas.',
+          error: dailySessionExpired
+            ? 'Sesión diaria vencida a medianoche. Por favor, inicie sesión nuevamente.'
+            : 'No autorizado. Se requiere iniciar sesión con credenciales válidas.',
+          ...(dailySessionExpired ? { code: 'DAILY_SESSION_EXPIRED' } : {}),
           details: authError || 'Token de acceso ausente o expirado'
         });
       }
@@ -681,12 +668,50 @@ async function startServer() {
     next();
   });
 
-  // Initialize and serve shared ticket PDFs
-  const sharedTicketsDir = path.join(process.cwd(), "shared_tickets");
+  // Initialize and serve shared ticket PDFs behind signed HMAC verification or active user JWT
+  const sharedTicketsDir = path.resolve(process.cwd(), "shared_tickets");
   if (!fs.existsSync(sharedTicketsDir)) {
     fs.mkdirSync(sharedTicketsDir, { recursive: true });
   }
-  app.use("/shared_tickets", express.static(sharedTicketsDir));
+  const createSharedTicketSignature = (saleId: string): string => {
+    return crypto.createHmac('sha256', JWT_SECRET).update(`shared_ticket:${saleId}`).digest('hex').slice(0, 32);
+  };
+  app.get("/shared_tickets/:filename", (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.pdf$/.test(filename)) {
+      return res.status(400).json({ error: "Nombre de archivo inválido." });
+    }
+    const saleIdPart = filename.replace(/\.pdf$/i, '');
+    const sigParam = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
+    const expectedSig = createSharedTicketSignature(saleIdPart);
+    let authorized = false;
+
+    if (sigParam && sigParam.length === expectedSig.length) {
+      try {
+        authorized = crypto.timingSafeEqual(Buffer.from(sigParam), Buffer.from(expectedSig));
+      } catch {
+        authorized = false;
+      }
+    }
+
+    if (!authorized && (req as any).verifiedUser) {
+      authorized = true;
+    }
+
+    if (!authorized) {
+      return res.status(401).json({ error: "No autorizado para acceder a este comprobante PDF." });
+    }
+
+    const resolvedPath = path.resolve(sharedTicketsDir, filename);
+    if (!resolvedPath.startsWith(sharedTicketsDir + path.sep)) {
+      return res.status(403).json({ error: "Acceso denegado." });
+    }
+    if (!fs.existsSync(resolvedPath)) {
+      return res.status(404).json({ error: "Comprobante PDF no encontrado." });
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    return res.sendFile(resolvedPath);
+  });
 
   const PORT = parseInt(process.env.PORT || '3000', 10);
   
@@ -736,7 +761,8 @@ async function startServer() {
 
     try {
       const decoded = jwt.verify(token, JWT_SECRET) as any;
-      if (!decoded || !decoded.id) {
+      const todayBolivia = getBoliviaISOString().slice(0, 10);
+      if (!decoded || !decoded.id || (decoded.sessionDate && String(decoded.sessionDate) !== todayBolivia)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return null;
@@ -776,7 +802,7 @@ async function startServer() {
       // V01: Voice channel is reserved exclusively to the main owner/admin declared in the plan
       const authUser = authenticateWebSocketUpgrade(request, socket, true);
       if (!authUser) return;
-      if (!isMainAdmin(authUser)) {
+      if (!isMainAdmin(authUser) || getGlobalKioskModeEnabled()) {
         socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
@@ -2040,7 +2066,10 @@ async function startServer() {
   });
 
   // REST API: Analyze Camera Photo or Uploaded File with Gemini 3.5 Flash
-  app.post("/api/analyze-file", async (req, res) => {
+  app.post("/api/analyze-file", enforcePermission('access_ai'), async (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+    }
     const { image, images, prompt, mimeType, mimeTypes } = req.body;
     
     let base64Images: string[] = [];
@@ -2797,8 +2826,14 @@ Responde estrictamente en formato JSON utilizando el esquema de salida indicado,
     }
   });
 
-  // REST API: Autonomous Patch Application (Hardened & Restricted to Admin Sandbox)
-  app.post("/api/diagnose/apply-patch", enforceAdmin, async (req, res) => {
+  // REST API: Autonomous Patch Application — Permanently disabled at runtime
+  app.post("/api/diagnose/apply-patch", enforceAdmin, async (_req, res) => {
+    return res.status(403).json({
+      error: "La modificación automática de código fuente está deshabilitada permanentemente por seguridad."
+    });
+  });
+
+  app.post("/api/diagnose/apply-patch-legacy-disabled", enforceAdmin, async (req, res) => {
     const { filePath, targetContent, replacementContent } = req.body;
     if (!filePath || !targetContent || !replacementContent) {
       return res.status(400).json({ error: "Faltan parámetros requeridos: filePath, targetContent, replacementContent" });
@@ -3053,7 +3088,10 @@ Responde estrictamente en formato JSON utilizando el esquema de salida indicado,
   });
 
   // REST API: Text Chat assistant with Gemini 3.5 Flash (for non-live written commands)
-  app.post("/api/chat-text", async (req, res) => {
+  app.post("/api/chat-text", enforcePermission('access_ai'), async (req, res) => {
+    if (isKioskLockedRequest(req)) {
+      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+    }
     const { text, cart } = req.body;
     if (!text || !text.trim()) {
       return res.status(400).json({ error: "No se proporcionó ningún texto." });
@@ -4261,6 +4299,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
   app.get("/api/product-groups", (req, res) => {
     try {
+      const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (isKioskReq || (!isAdmin && userPerms.view_inventory === false)) {
+        return res.status(403).json({ error: "No tienes autorización para consultar grupos de productos." });
+      }
       const groups = db.prepare("SELECT * FROM product_groups ORDER BY name COLLATE NOCASE ASC").all() as any[];
       const items = db.prepare("SELECT group_id, product_id FROM product_group_items").all() as any[];
       const map = new Map<number, number[]>();
@@ -4631,10 +4677,16 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/products/:id/stock-history", (req, res) => {
     const { id } = req.params;
     try {
+      if (isKioskLockedRequest(req)) {
+        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: el historial de stock está restringido." });
+      }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_movements !== true && userPerms.view_audit !== true) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el historial de movimientos de stock." });
+      }
       const canViewCosts = isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports;
 
       const product = db.prepare('SELECT id, stock, price_unit, updated_at FROM products WHERE id = ?').get(id) as any;
@@ -5505,33 +5557,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  // Log custom system audit from client (strictly bound to verified JWT identity)
-  app.post("/api/system-audit", (req, res) => {
-    try {
-      const auditUser = (req as any).auditUser || {};
-      const payload = req.body || {};
-
-      if (payload.severity === 'critical' && !payload.reason) {
-        return res.status(400).json({ error: "Motivo obligatorio para registrar eventos críticos." });
-      }
-
-      const logId = insertSystemAuditLog({
-        ...payload,
-        userId: auditUser.userId,
-        userName: auditUser.userName,
-        userRole: auditUser.userRole,
-        user_id: auditUser.userId,
-        user_name: auditUser.userName,
-        user_role: auditUser.userRole,
-        userAgent: auditUser.userAgent,
-        ipAddress: auditUser.ipAddress,
-        status: payload.status || 'success'
-      });
-
-      res.json({ success: true, logId });
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
-    }
+  // External arbitrary client audit log injection permanently disabled (audit logs originate strictly from verified server operations)
+  app.post("/api/system-audit", enforceAdmin, (_req, res) => {
+    return res.status(403).json({
+      error: "Inserción externa de registros de auditoría deshabilitada: la bitácora solo registra operaciones humanas verificadas en el servidor."
+    });
   });
 
   // Product-specific sales history (Registro de Ventas)
@@ -5835,6 +5865,17 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   });
 
   app.post("/api/clients", async (req, res) => {
+    const verifiedUser = (req as any).verifiedUser;
+    if (!verifiedUser) {
+      return res.status(401).json({ error: "Sesión requerida." });
+    }
+    const isKioskReq = isKioskLockedRequest(req);
+    const uRole = String(verifiedUser.role || '').toLowerCase();
+    const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
+    const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
+    if (!isAdmin && userPerms.create_sales === false && userPerms.manage_clients !== true) {
+      return res.status(403).json({ error: "No tienes autorización para registrar clientes." });
+    }
     const { name, phone } = req.body;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: "El nombre del cliente es obligatorio." });
@@ -5845,6 +5886,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const existing = db.prepare('SELECT id, name, phone, points FROM clients WHERE LOWER(trim(name)) = LOWER(trim(?))').get(cleanName) as any;
       if (existing) {
         if (cleanPhone && cleanPhone !== existing.phone) {
+          if (isKioskReq && !isAdmin) {
+            return res.json({ success: true, id: existing.id, points: existing.points || 0 });
+          }
           const clientId = Number(existing.id);
           const { response: updResp } = await runAtomicCloudOperation({
             userContext: extractUserContext(req),
@@ -7687,16 +7731,32 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  // FASE 4: Listado global de devoluciones auditadas
+  // FASE 4: Listado global de devoluciones auditadas (con alcance estricto por rol y Modo Kiosco)
   app.get("/api/sale-returns", (req, res) => {
     try {
-      const returns = db.prepare(`
-        SELECT sr.*, s.created_at as original_sale_date, s.total as original_sale_total
-        FROM sale_returns sr
-        LEFT JOIN sales s ON sr.sale_id = s.id
-        ORDER BY sr.id DESC
-        LIMIT 200
-      `).all();
+      const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      const ownOnly = isKioskReq || (!isAdmin && userPerms.view_own_sales_only !== false && !userPerms.view_reports);
+
+      const returns = ownOnly && verifiedUser?.id
+        ? db.prepare(`
+            SELECT sr.*, s.created_at as original_sale_date, s.total as original_sale_total
+            FROM sale_returns sr
+            LEFT JOIN sales s ON sr.sale_id = s.id
+            WHERE s.user_id = ?
+            ORDER BY sr.id DESC
+            LIMIT 200
+          `).all(Number(verifiedUser.id))
+        : db.prepare(`
+            SELECT sr.*, s.created_at as original_sale_date, s.total as original_sale_total
+            FROM sale_returns sr
+            LEFT JOIN sales s ON sr.sale_id = s.id
+            ORDER BY sr.id DESC
+            LIMIT 200
+          `).all();
       res.json(returns);
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -8952,19 +9012,52 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     }
   });
 
-  // REST API: Save and Share Ticket PDF for WhatsApp
+  // REST API: Save and Share Ticket PDF for WhatsApp (Authenticated + Sale Ownership + HMAC URL Signature)
   app.post("/api/tickets/share", (req, res) => {
+    const verifiedUser = (req as any).verifiedUser;
+    if (!verifiedUser) {
+      return res.status(401).json({ error: "Sesión requerida para generar enlaces de comprobante." });
+    }
+    const isKioskReq = isKioskLockedRequest(req);
+    const uRole = String(verifiedUser.role || '').toLowerCase();
+    const isAdmin = !isKioskReq && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+    const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
+    if (!isAdmin && userPerms.create_sales === false && userPerms.reprint_tickets === false) {
+      return res.status(403).json({ error: "No tienes autorización para compartir comprobantes PDF." });
+    }
+
     const { saleId, pdfBase64 } = req.body;
     const safeSaleId = String(saleId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!safeSaleId || !pdfBase64) {
+    if (!safeSaleId || !pdfBase64 || typeof pdfBase64 !== 'string') {
       return res.status(400).json({ error: "Falta el ID de venta válido o los datos del PDF en base64." });
     }
+
     try {
+      const saleRow = db.prepare('SELECT id, user_id FROM sales WHERE id = ?').get(safeSaleId) as any;
+      if (!saleRow) {
+        return res.status(404).json({ error: "Venta no encontrada." });
+      }
+      if (!isAdmin && saleRow.user_id && Number(saleRow.user_id) !== Number(verifiedUser.id)) {
+        return res.status(403).json({ error: "No tienes autorización para compartir comprobantes de otros vendedores." });
+      }
+
       const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/, "");
-      const filePath = path.join(process.cwd(), "shared_tickets", `${safeSaleId}.pdf`);
-      fs.writeFileSync(filePath, cleanBase64, 'base64');
-      
-      const shareUrl = `${req.protocol}://${req.get('host')}/shared_tickets/${safeSaleId}.pdf`;
+      const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+      if (pdfBuffer.length === 0 || pdfBuffer.length > 5 * 1024 * 1024) {
+        return res.status(400).json({ error: "El tamaño del archivo PDF supera el límite permitido (5 MB)." });
+      }
+      if (pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+        return res.status(400).json({ error: "El contenido proporcionado no corresponde a un archivo PDF válido." });
+      }
+
+      const filePath = path.resolve(sharedTicketsDir, `${safeSaleId}.pdf`);
+      if (!filePath.startsWith(sharedTicketsDir + path.sep)) {
+        return res.status(403).json({ error: "Ruta de archivo inválida." });
+      }
+      fs.writeFileSync(filePath, pdfBuffer);
+
+      const sig = createSharedTicketSignature(safeSaleId);
+      const shareUrl = `${req.protocol}://${req.get('host')}/shared_tickets/${safeSaleId}.pdf?sig=${sig}`;
       res.json({ success: true, url: shareUrl });
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -9346,6 +9439,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // REST API: Pending Sales (Ventas Pendientes / Cotizaciones / Reservas / Envíos)
   app.get("/api/pending-sales", (req, res) => {
     try {
+      const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_pending_sales === false && userPerms.create_pending_sales === false) {
+        return res.status(403).json({ error: "No tienes autorización para consultar ventas pendientes o pedidos." });
+      }
       const sales = db.prepare(`SELECT * FROM pending_sales WHERE status = 'pendiente' ORDER BY created_at DESC`).all() as any[];
       const nowMs = Date.now();
       const fullSales = sales.map(sale => {
@@ -9683,12 +9784,13 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         : true;
 
       const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-      const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(String(verifiedUser?.role || '').toLowerCase()) || isMainAdmin(verifiedUser));
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(String(verifiedUser?.role || '').toLowerCase()) || isMainAdmin(verifiedUser)));
       if (!isAdmin && userPerms.edit_pending_sales === false) {
         return res.status(403).json({ error: "No tienes autorización para editar pedidos o ventas pendientes." });
       }
-      const canModifyPrices = isAdmin || !!userPerms.modify_prices || !!userPerms.edit_prices;
+      const canModifyPrices = isAdmin || (!isKioskReq && (!!userPerms.modify_prices || !!userPerms.edit_prices));
       const currentRate = Number(existing.exchange_rate || 6.96);
       const safeCurrency = existing.currency || 'BOB';
 
@@ -9836,7 +9938,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = ['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskLockedRequest(req) && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
     // Y02: Strictly enforce edit_pending_sales permission regardless of create_pending_sales
     if (!isAdmin && userPerms.edit_pending_sales === false) {
@@ -9901,7 +10003,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = ['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskLockedRequest(req) && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
     // Y01: Strictly enforce delete_pending_sales / cancel_pending_sales if either is explicitly false
     if (!isAdmin && (userPerms.delete_pending_sales === false || userPerms.cancel_pending_sales === false)) {
@@ -9977,7 +10079,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = ['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskLockedRequest(req) && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
     if (!isAdmin && (userPerms.edit_pending_sales === false || userPerms.complete_pending_sales === false)) {
       return res.status(403).json({ error: "No tienes autorización para registrar abonos en ventas pendientes." });
@@ -10140,6 +10242,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/pending-sales/:id/history", (req, res) => {
     const { id } = req.params;
     try {
+      const verifiedUser = (req as any).verifiedUser;
+      const isKioskReq = isKioskLockedRequest(req);
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      if (!isAdmin && userPerms.view_pending_sales === false && userPerms.create_pending_sales === false) {
+        return res.status(403).json({ error: "No tienes autorización para consultar el historial de pagos de ventas pendientes." });
+      }
       const history = db.prepare(`
         SELECT psp.*, u.username as user_name 
         FROM pending_sale_payments psp 
@@ -10162,7 +10272,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = ['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser);
+    const isAdmin = !isKioskLockedRequest(req) && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
     if (!isAdmin && (userPerms.complete_pending_sales === false || userPerms.create_sales === false)) {
       return res.status(403).json({ error: "No tienes autorización para finalizar o cobrar ventas pendientes." });
@@ -10653,11 +10763,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   let isBackSyncing = false;
   let lastSyncTime = new Date().toISOString();
 
-  app.get("/api/sync/status", (req, res) => {
+  app.get("/api/sync/status", enforceAdmin, (req, res) => {
     res.json({ isSyncing: isBackSyncing, lastSyncTime, deduplication: getSyncDeduplicationStats() });
   });
 
-  app.post("/api/sync/trigger", async (req, res) => {
+  app.post("/api/sync/trigger", enforceAdmin, async (req, res) => {
     if (isBackSyncing) {
       return res.json({ status: "already_syncing", lastSyncTime });
     }
@@ -12360,7 +12470,10 @@ DIRECTIVAS CRÍTICAS:
       const canViewCosts = !isKioskReq && (isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices);
 
       const cierreRow = db.prepare('SELECT user_id FROM caja_cierres WHERE id = ?').get(id) as any;
-      if (cierreRow && !isAdmin && verifiedUser && Number(cierreRow.user_id) !== Number(verifiedUser.id)) {
+      if (!cierreRow) {
+        return res.status(404).json({ error: "Cierre de caja no encontrado." });
+      }
+      if (!isAdmin && verifiedUser && Number(cierreRow.user_id) !== Number(verifiedUser.id)) {
         return res.status(403).json({ error: "No tienes autorización para consultar las ventas de este cierre de caja." });
       }
 
@@ -12497,7 +12610,6 @@ DIRECTIVAS CRÍTICAS:
         if (!isAdmin) {
           return res.status(403).json({ error: "Acceso denegado: Solo administradores fuera de Modo Kiosco pueden forzar una nueva sesión y cancelar auditorías activas." });
         }
-        db.prepare("UPDATE inventory_counts SET status = 'cancelado', notes = 'Cancelada por administrador al forzar nueva auditoría' WHERE status IN ('en_progreso', 'pausado')").run();
       } else {
         const activeSession = db.prepare("SELECT id FROM inventory_counts WHERE status IN ('en_progreso', 'pausado') ORDER BY id DESC").get() as any;
         if (activeSession) {
@@ -13478,182 +13590,13 @@ DIRECTIVAS CRÍTICAS:
 
   // --- NUEVOS ENDPOINTS: CAJA ACUMULATIVA INDIVIDUAL (PARTE 4) ---
 
-  // Self-healing helper to ensure cash accounts and cash movements are 100% consistent with sales
-  function selfHealCashAccounts(targetSellerId?: number) {
-    try {
-      // Get current exchange rate
-      const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
-      const currentRate = rateRow ? parseFloat(rateRow.value) : 6.96;
-
-      // Gather all sale IDs already settled in cash_settlements so self-heal never resurrects them as 'pendiente'
-      const settledSaleIds = new Set<number>();
-      try {
-        const settlementRows = db.prepare("SELECT sale_ids FROM cash_settlements WHERE sale_ids IS NOT NULL").all() as any[];
-        for (const sr of settlementRows) {
-          try {
-            const parsed = JSON.parse(sr.sale_ids);
-            if (Array.isArray(parsed)) {
-              for (const sid of parsed) {
-                if (sid !== null && sid !== undefined) settledSaleIds.add(Number(sid));
-              }
-            }
-          } catch (_) {}
-        }
-      } catch (_) {}
-
-      const parseTsMs = (raw: any): number => {
-        if (!raw) return 0;
-        const s = String(raw).trim();
-        if (!s) return 0;
-        if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
-          const ms = new Date(s.replace(' ', 'T') + 'Z').getTime();
-          return Number.isFinite(ms) ? ms : 0;
-        }
-        const ms = new Date(s).getTime();
-        return Number.isFinite(ms) ? ms : 0;
-      };
-
-      const sellerLastSettlementMs = new Map<number, number>();
-      try {
-        const accRows = db.prepare("SELECT seller_id, last_settlement_at FROM cash_accounts WHERE last_settlement_at IS NOT NULL").all() as any[];
-        for (const ar of accRows) {
-          if (ar.seller_id !== undefined && ar.last_settlement_at) {
-            sellerLastSettlementMs.set(Number(ar.seller_id), parseTsMs(ar.last_settlement_at));
-          }
-        }
-      } catch (_) {}
-
-      // 1. Find all sales where closure/cierre is NULL and there is NO cash movement for that sale
-      // Note: credit sales ('Crédito') only generate cash movements if they have an initial abono > 0
-      const missingMovementsQuery = targetSellerId 
-        ? db.prepare(`
-            SELECT s.*, u.username as seller_username
-            FROM sales s
-            JOIN users u ON s.user_id = u.id
-            LEFT JOIN cash_movements m ON s.id = m.sale_id
-            WHERE s.cierre_id IS NULL AND m.id IS NULL AND s.user_id = ?
-          `)
-        : db.prepare(`
-            SELECT s.*, u.username as seller_username
-            FROM sales s
-            JOIN users u ON s.user_id = u.id
-            LEFT JOIN cash_movements m ON s.id = m.sale_id
-            WHERE s.cierre_id IS NULL AND m.id IS NULL
-          `);
-
-      const missingSales = missingMovementsQuery.all(targetSellerId ? [targetSellerId] : []) as any[];
-
-      const newlyCreatedMovementIds: number[] = [];
-      const affectedSellerIds = new Set<number>();
-
-      if (missingSales.length > 0) {
-        console.log(`[Self-Heal] Found ${missingSales.length} sales missing their cash movements. Repairing...`);
-        
-        db.transaction(() => {
-          for (const sale of missingSales) {
-            const isCredit = sale.payment_method === 'Crédito';
-            // Cash movement amount: for credit sales, it is the initial abono; for others, it is the total sale amount
-            const receivedAmount = isCredit ? Math.min(sale.total, Math.max(0, Number(sale.initial_abono || 0))) : sale.total;
-            
-            // If it's a credit sale with 0 initial abono, no cash movement is needed
-            if (isCredit && receivedAmount === 0) {
-              continue;
-            }
-
-            const saleCreatedMs = parseTsMs(sale.created_at);
-            const lastSettleMs = sellerLastSettlementMs.get(Number(sale.user_id)) || 0;
-            const isAlreadySettled = settledSaleIds.has(Number(sale.id)) || (lastSettleMs > 0 && saleCreatedMs > 0 && saleCreatedMs <= lastSettleMs);
-            const targetStatus = isAlreadySettled ? 'liquidado' : 'pendiente';
-
-            // Insert the missing cash movement in SQLite using the sale's timestamp
-            const result = db.prepare(`
-              INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes, created_at)
-              VALUES (?, ?, 'venta', ?, ?, ?, ?, ?, ?)
-            `).run(
-              sale.user_id,
-              sale.id,
-              receivedAmount,
-              sale.currency || 'BOB',
-              sale.payment_method || 'Efectivo',
-              targetStatus,
-              `Sincronización de venta #${sale.id} (Autoreparado)`,
-              sale.created_at ? sale.created_at.replace('T', ' ').substring(0, 19) : new Date().toISOString().replace('T', ' ').substring(0, 19)
-            );
-
-            newlyCreatedMovementIds.push(result.lastInsertRowid as number);
-            affectedSellerIds.add(sale.user_id);
-          }
-        })();
-      }
-
-      // 2. Recalculate and heal current_balance for cash accounts of affected (or all) sellers
-      const sellersToHeal = targetSellerId 
-        ? [targetSellerId] 
-        : (db.prepare("SELECT DISTINCT id FROM users WHERE role = 'vendedor' OR role = 'admin' OR role = 'propietario' OR role = 'administrador'").all() as any[]).map(u => u.id);
-
-      const updatedAccountIds: number[] = [];
-
-      for (const sellerId of sellersToHeal) {
-        // Ensure account exists
-        const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(sellerId) as any;
-        if (!sellerRow) continue;
-        const sName = sellerRow.username;
-
-        db.prepare(`
-          INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
-          VALUES (?, ?, 0.0)
-        `).run(sellerId, sName);
-
-        const account = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
-        const lastSettleMs = account?.last_settlement_at ? parseTsMs(account.last_settlement_at) : 0;
-
-        // Ensure any 'pendiente' movement that belongs to an already-settled sale or predates last_settlement_at is marked 'liquidado'
-        const rawPending = db.prepare("SELECT id, sale_id, created_at FROM cash_movements WHERE seller_id = ? AND status = 'pendiente'").all(sellerId) as any[];
-        for (const pm of rawPending) {
-          const pmCreatedMs = parseTsMs(pm.created_at);
-          if ((pm.sale_id && settledSaleIds.has(Number(pm.sale_id))) || (lastSettleMs > 0 && pmCreatedMs > 0 && pmCreatedMs <= lastSettleMs)) {
-            db.prepare("UPDATE cash_movements SET status = 'liquidado' WHERE id = ?").run(pm.id);
-            newlyCreatedMovementIds.push(Number(pm.id));
-          }
-        }
-        
-        // Sum all pending movements using historical exchange rate of the sale
-        const pendingMovements = db.prepare(`
-          SELECT m.*, s.exchange_rate as sale_exchange_rate
-          FROM cash_movements m
-          LEFT JOIN sales s ON m.sale_id = s.id
-          WHERE m.seller_id = ? AND m.status = 'pendiente'
-        `).all(sellerId) as any[];
-        let calculatedBalance = 0;
-        for (const m of pendingMovements) {
-          const rate = Number(m.sale_exchange_rate || currentRate);
-          const rawAmt = Number(m.amount) || 0;
-          const signedAmt = (m.type === 'devolucion' || m.type === 'retiro_manual') && rawAmt > 0 ? -rawAmt : rawAmt;
-          const amtInBs = m.currency === 'USD' ? (signedAmt * rate) : signedAmt;
-          calculatedBalance += amtInBs;
-        }
-        calculatedBalance = Math.round(calculatedBalance * 100) / 100;
-
-        if (Math.abs(account.current_balance - calculatedBalance) > 0.01) {
-          console.log(`[Self-Heal] Updating current_balance of cash account for seller ${sName} (${sellerId}) from ${account.current_balance} to ${calculatedBalance}`);
-          db.prepare('UPDATE cash_accounts SET current_balance = ?, updated_at = ? WHERE seller_id = ?').run(calculatedBalance, getBoliviaISOString(), sellerId);
-          updatedAccountIds.push(account.id);
-        }
-      }
-
-      // 3. Push all healed entities to Firestore to synchronize the ledger
-      if (newlyCreatedMovementIds.length > 0 || updatedAccountIds.length > 0) {
-        syncAfterWrite({
-          cash_movements: newlyCreatedMovementIds,
-          cash_accounts: updatedAccountIds
-        });
-      }
-    } catch (err: any) {
-      console.warn("[Self-Heal Exception] Failed to run self-healing on cash accounts:", err.message);
-    }
+  // Automatic cash account / movement self-healing permanently disabled:
+  // No automated process may create movements or overwrite drawer balances without explicit human action.
+  function selfHealCashAccounts(_targetSellerId?: number) {
+    return;
   }
 
-  // Obtener estado de cajas de vendedores
+  // Obtener estado de cajas de vendedores (100% solo lectura, sin creación/modificación automática)
   app.get("/api/cash-accounts", (req, res) => {
     try {
       const verifiedUser = (req as any).verifiedUser;
@@ -13664,13 +13607,6 @@ DIRECTIVAS CRÍTICAS:
       const uRole = String(verifiedUser.role || '').toLowerCase();
       const userId = Number(verifiedUser.id);
       const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
-
-      // Trigger self-healing first!
-      if (!isAdmin) {
-        selfHealCashAccounts(userId);
-      } else {
-        selfHealCashAccounts(); // heals everyone
-      }
 
       const rateRow = db.prepare("SELECT value FROM settings WHERE key = 'exchange_rate'").get() as any;
       const currentRate = rateRow ? parseFloat(rateRow.value) || 6.96 : 6.96;
@@ -13717,25 +13653,43 @@ DIRECTIVAS CRÍTICAS:
       };
 
       if (!isAdmin) {
-        // A seller can only see their own cash account!
+        // A seller can only see their own cash account (virtual empty view if not yet opened)
         const account = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(userId);
         if (!account) {
-          // If none exists, return empty structure or auto-create
           const sNameRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId) as any;
           const sName = sNameRow?.username || 'Cajero';
-          db.prepare('INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance) VALUES (?, ?, 0.0)').run(userId, sName);
-          const fresh = db.prepare('SELECT * FROM cash_accounts WHERE seller_id = ?').get(userId);
-          return res.json([enrichAccountWithBreakdown(fresh)]);
+          return res.json([enrichAccountWithBreakdown({
+            id: 0,
+            seller_id: userId,
+            seller_username: sName,
+            current_balance: 0,
+            last_settlement_at: null,
+            updated_at: null
+          })]);
         }
         return res.json([enrichAccountWithBreakdown(account)]);
       } else {
-        // Admin or owner can see all seller cash accounts
+        // Admin or owner can see all seller cash accounts (without inserting new DB rows on GET)
         const sellers = db.prepare("SELECT id, username FROM users WHERE role IN ('vendedor', 'admin', 'propietario', 'administrador')").all() as any[];
-        for (const s of sellers) {
-          db.prepare('INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance) VALUES (?, ?, 0.0)').run(s.id, s.username);
-        }
         const accounts = db.prepare('SELECT * FROM cash_accounts').all() as any[];
-        res.json(accounts.map(enrichAccountWithBreakdown));
+        const accountBySellerId = new Map<number, any>();
+        for (const acc of accounts) {
+          accountBySellerId.set(Number(acc.seller_id), acc);
+        }
+        const combinedAccounts = [...accounts];
+        for (const s of sellers) {
+          if (!accountBySellerId.has(Number(s.id))) {
+            combinedAccounts.push({
+              id: 0,
+              seller_id: Number(s.id),
+              seller_username: s.username,
+              current_balance: 0,
+              last_settlement_at: null,
+              updated_at: null
+            });
+          }
+        }
+        res.json(combinedAccounts.map(enrichAccountWithBreakdown));
       }
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -14696,6 +14650,9 @@ DIRECTIVAS CRÍTICAS:
                 } else if (fc.name === "registerPartialPayment") {
                   const { clientNameOrPhone, amount, paymentMethod, notes } = fc.args as any;
                   try {
+                    if (getGlobalKioskModeEnabled()) {
+                      throw new Error("Operación bloqueada mientras el Modo Kiosco esté activo.");
+                    }
                     const payAmount = Math.max(0, Number(amount || 0));
                     if (payAmount <= 0) {
                       throw new Error("El monto a de abonar debe ser mayor a cero.");
@@ -14936,12 +14893,16 @@ DIRECTIVAS CRÍTICAS:
                 } else if (fc.name === "executeDatabaseQuery") {
                   const { sql, params } = fc.args as any;
                   try {
-                    const cleanSql = String(sql || "").trim().toLowerCase();
-                    if (!cleanSql.startsWith("select") || /\b(insert|update|delete|drop|alter|replace|create|attach|pragma)\b/i.test(cleanSql)) {
-                      throw new Error("Solo se permiten consultas SELECT de lectura. Toda modificación directa a la base de datos está bloqueada.");
+                    const strippedSql = String(sql || "")
+                      .replace(/\/\*[\s\S]*?\*\//g, " ")
+                      .replace(/--[^\n\r]*/g, " ")
+                      .trim();
+                    const cleanSql = strippedSql.toLowerCase();
+                    if (!/^select\b/i.test(cleanSql) || strippedSql.includes(";") || /\b(insert|update|delete|drop|alter|replace|create|attach|detach|vacuum|reindex|pragma)\b/i.test(cleanSql)) {
+                      throw new Error("Solo se permiten consultas SELECT simples de lectura. Toda modificación directa a la base de datos está bloqueada.");
                     }
-                    const stmt = db.prepare(sql);
-                    const result = stmt.all(...(params || []));
+                    const stmt = db.prepare(strippedSql);
+                    const result = stmt.all(...(Array.isArray(params) ? params : []));
                     activeSession.sendToolResponse({
                       functionResponses: [{
                         id: fc.id,
@@ -15437,51 +15398,55 @@ Responde de forma sumamente atenta, con alta proactividad, y con precisión mate
     console.log(`Server listening on port http://0.0.0.0:${PORT}`);
   });
 
-  // PILAR 1: Start Cloud Firestore hydration immediately on server boot using event-loop yielding
-  // Static assets (/assets/*, index.html) respond in <10ms while API catalog/write routes await ensureCloudHydrated()
-  setImmediate(() => {
-    dbAsyncLocalStorage.run({ isSandbox: false }, () => {
-      (async () => {
-        try {
-          console.log("[Sync] Hydrating production SQLite database (gtr_pos.db) from Cloud Firestore (Single Source of Truth)...");
-          await ensureCloudHydrated(15000);
-          console.log("[Sync] Startup Cloud-Authority hydration and ledger reconciliation completed.");
-
-          // Ensure sandbox database is also initialized from verified production database if empty/outdated
+  // PILAR 1: Start Cloud Firestore hydration only in production processes (never touch prod DB in test/sandbox runs)
+  const bootEnv = String(process.env.APP_ENV || '').toLowerCase().trim();
+  const bootNodeEnv = String(process.env.NODE_ENV || '').toLowerCase().trim();
+  const isIsolatedTestOrSandboxProcess = bootEnv === 'test' || bootEnv === 'sandbox' || bootNodeEnv === 'test';
+  if (!isIsolatedTestOrSandboxProcess) {
+    setImmediate(() => {
+      dbAsyncLocalStorage.run({ isSandbox: false }, () => {
+        (async () => {
           try {
-            const prodSales = (db.prepare("SELECT COUNT(*) as c FROM sales").get() as any)?.c || 0;
-            dbAsyncLocalStorage.run({ isSandbox: true }, () => {
-              const sbSales = (db.prepare("SELECT COUNT(*) as c FROM sales").get() as any)?.c || 0;
-              if (prodSales >= 398 && sbSales < 398) {
-                cloneProductionToSandbox();
-              }
-            });
-          } catch (_) {}
+            console.log("[Sync] Hydrating production SQLite database (gtr_pos.db) from Cloud Firestore (Single Source of Truth)...");
+            await ensureCloudHydrated(15000);
+            console.log("[Sync] Startup Cloud-Authority hydration and ledger reconciliation completed.");
 
-          // 2. Periodic Read-Only Health Diagnostics (Runs every 15 minutes) - Never auto-restores or overwrites
-          setInterval(() => {
-            dbAsyncLocalStorage.run({ isSandbox: false }, () => {
-              try {
-                const prodCount = db.prepare("SELECT count(*) as c FROM products").get() as any;
-                const stockHealth = db.prepare("SELECT SUM(CASE WHEN stock > 0 THEN 1 ELSE 0 END) as positive, SUM(COALESCE(stock, 0)) as totalUnits FROM products").get() as any;
-                const total = prodCount?.c || 0;
-                const positive = stockHealth?.positive || 0;
-                const totalUnits = stockHealth?.totalUnits || 0;
-
-                if (total < 50 || (positive < 30 && totalUnits < 500)) {
-                  console.warn(`[Catalog Health Alert] Low catalog metrics detected (Total: ${total}, Positive: ${positive}, Units: ${totalUnits}). Preserving live data; manual review recommended.`);
+            // Ensure sandbox database is also initialized from verified production database if empty/outdated
+            try {
+              const prodSales = (db.prepare("SELECT COUNT(*) as c FROM sales").get() as any)?.c || 0;
+              dbAsyncLocalStorage.run({ isSandbox: true }, () => {
+                const sbSales = (db.prepare("SELECT COUNT(*) as c FROM sales").get() as any)?.c || 0;
+                if (prodSales >= 398 && sbSales < 398) {
+                  cloneProductionToSandbox();
                 }
-              } catch (mErr: any) {
-                console.warn("[Health Monitor] Notice:", mErr.message);
-              }
-            });
-          }, 15 * 60 * 1000);
-        } catch (err: any) {
-          console.warn("[Sync] Startup pull bypassed or failed:", err.message);
-        }
-      })().catch(() => {});
+              });
+            } catch (_) {}
+
+            // 2. Periodic Read-Only Health Diagnostics (Runs every 15 minutes) - Never auto-restores or overwrites
+            setInterval(() => {
+              dbAsyncLocalStorage.run({ isSandbox: false }, () => {
+                try {
+                  const prodCount = db.prepare("SELECT count(*) as c FROM products").get() as any;
+                  const stockHealth = db.prepare("SELECT SUM(CASE WHEN stock > 0 THEN 1 ELSE 0 END) as positive, SUM(COALESCE(stock, 0)) as totalUnits FROM products").get() as any;
+                  const total = prodCount?.c || 0;
+                  const positive = stockHealth?.positive || 0;
+                  const totalUnits = stockHealth?.totalUnits || 0;
+
+                  if (total < 50 || (positive < 30 && totalUnits < 500)) {
+                    console.warn(`[Catalog Health Alert] Low catalog metrics detected (Total: ${total}, Positive: ${positive}, Units: ${totalUnits}). Preserving live data; manual review recommended.`);
+                  }
+                } catch (mErr: any) {
+                  console.warn("[Health Monitor] Notice:", mErr.message);
+                }
+              });
+            }, 15 * 60 * 1000);
+          } catch (err: any) {
+            console.warn("[Sync] Startup pull bypassed or failed:", err.message);
+          }
+        })().catch(() => {});
+      });
     });
-  });
+  }
 }
 
 startServer();

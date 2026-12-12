@@ -3265,10 +3265,12 @@ export default function POS() {
                                 <span>Ver Última Venta</span>
                             </motion.button>
                             
-                            {/* Live exchange badge */}
+                            {/* Live exchange badge — hidden in Kiosk mode */}
+                            {!kioskMode && !isKioskLocked && user?.permissions?.view_exchange_rate !== false && (
                             <span className="text-[8.5px] font-black uppercase text-slate-400 bg-slate-105 dark:bg-black/15 border border-slate-200/50 dark:border-slate-800 px-2.5 py-1.5 rounded-xl tracking-wider select-none shrink-0">
                                 💵 CAMBIO: $1 = {(exchangeRate || 6.96).toFixed(2)} Bs.
                             </span>
+                            )}
                         </div>
                     </div>
 

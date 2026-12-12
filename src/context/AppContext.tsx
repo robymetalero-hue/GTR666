@@ -1510,7 +1510,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setHasMoreProducts(false);
     };
 
-    // Eagerly preload complete product catalog immediately on mount and purge stale SW caches
+    // Purge stale SW caches on mount (catalog and lock polling start only after login)
     useEffect(() => {
         if ('caches' in window) {
             caches.open('api-cache').then(cache => {
@@ -1523,7 +1523,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 });
             }).catch(() => {});
         }
-        fetchProducts().catch(() => {});
+    }, []);
+
+    // Poll inventory lock status only while signed in with an active user session
+    useEffect(() => {
+        if (!user || !user.username || user.username === 'none') return;
         fetchInventoryLockStatus().catch(() => {});
 
         const handleInvOp = () => {
@@ -1539,7 +1543,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             window.removeEventListener('inventory_operation', handleInvOp);
             clearInterval(lockInterval);
         };
-    }, []);
+    }, [user?.id, user?.username]);
 
     const fetchClients = async () => {
         try {
@@ -1774,6 +1778,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const triggerOnlineSync = async (forceFull = false) => {
         if (navigator.onLine === false) return;
+        if (!user || !user.username || user.username === 'none') return;
         if (syncRunningRef.current) return;
         syncRunningRef.current = true;
         setIsSyncing(true);
@@ -1781,6 +1786,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         try {
             // 100% Online Architecture: Purge any legacy device offline queues so stale phones never overwrite the main DB
             await purgeStaleOfflineQueuesAndCaches();
+
+            const roleLower = String(user.role || '').toLowerCase();
+            const usernameLower = String(user.username || '').toLowerCase().trim();
+            const isAdminSyncer = !isKioskLocked && (
+                ['admin', 'administrador', 'propietario'].includes(roleLower) ||
+                Number(user.id) === 1 ||
+                usernameLower === 'admin' ||
+                usernameLower === 'roby'
+            );
+
+            if (!isAdminSyncer) {
+                await Promise.allSettled([
+                    fetchProducts(undefined, forceFull),
+                    fetchClients(),
+                    fetchExchangeRate(),
+                    fetchDepartments()
+                ]);
+                setSyncError(null);
+                return;
+            }
 
             console.log("[PWA Sync] Syncing with Google Cloud Firestore in real-time...");
             const token = localStorage.getItem('auth_token');
@@ -2007,7 +2032,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                         setNetworkQuality(quality);
                         setIsOffline(false);
                         setSyncError(null);
-                        if (wasOffline) {
+                        if (wasOffline && user && user.username && user.username !== 'none') {
                             fetchProducts().catch(() => {});
                             fetchExchangeRate().catch(() => {});
                         }
@@ -2043,14 +2068,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             window.removeEventListener('online', handleWakeUpOrFocus);
             document.removeEventListener('visibilitychange', handleWakeUpOrFocus);
         };
-    }, [isOffline]);
+    }, [isOffline, user?.id, user?.username]);
 
-    // Auto trigger sync when the system transitions to online
+    // Auto trigger sync when the system transitions to online for signed-in sessions
     useEffect(() => {
-        if (!isOffline && navigator.onLine) {
+        if (!isOffline && navigator.onLine && user && user.username && user.username !== 'none') {
             triggerOnlineSync();
         }
-    }, [isOffline]);
+    }, [isOffline, user?.id, user?.username]);
 
     const showNotification = (message: string, type: 'success' | 'error' | 'warn' | 'info' = 'success') => {
         safeDispatchEvent('triggerNotification', {

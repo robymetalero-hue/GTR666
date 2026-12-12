@@ -267,6 +267,14 @@ export async function ensureCloudHydrated(timeoutMs: number = 6000): Promise<voi
   if (isCloudHydrated || isCurrentContextSandbox() || !firestore || checkQuota()) {
     return;
   }
+  try {
+    const prodCount = (db.prepare("SELECT COUNT(*) as count FROM products").get() as any)?.count || 0;
+    const salesCount = (db.prepare("SELECT COUNT(*) as count FROM sales").get() as any)?.count || 0;
+    if (prodCount > 0 || salesCount > 0) {
+      isCloudHydrated = true;
+      return;
+    }
+  } catch (_) {}
   if (!initialCloudHydrationPromise) {
     initialCloudHydrationPromise = pullFirestoreToLocal(true).finally(() => {
       isCloudHydrated = true;
@@ -277,61 +285,11 @@ export async function ensureCloudHydrated(timeoutMs: number = 6000): Promise<voi
 }
 
 /**
- * PILAR 2 (Pre-Mutation Cloud Check):
- * Before mutating stock on one or more products (sale, stock arrival, or manual edit),
- * fetches their latest live document from Cloud Firestore and updates local SQLite if
- * the remote document has a newer updated_at timestamp.
+ * Disabled automatic pre-mutation overwrites from remote snapshots:
+ * Stock and price changes may only be performed by explicit, audited human operations.
  */
-export async function syncSpecificProductsFromCloud(productIds: number[]): Promise<void> {
-  if (!firestore || checkQuota() || isCurrentContextSandbox()) return;
-  const uniqueIds = Array.from(new Set(productIds.map(Number).filter(n => Number.isInteger(n) && n > 0)));
-  if (uniqueIds.length === 0) return;
-
-  try {
-    await ensureCloudHydrated(4000);
-    await ensureServerAuth();
-
-    const parseTs = (raw: any): number => {
-      if (!raw) return 0;
-      const s = String(raw).trim();
-      if (!s) return 0;
-      if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
-        const ms = new Date(s.replace(' ', 'T') + 'Z').getTime();
-        return Number.isFinite(ms) ? ms : 0;
-      }
-      const ms = new Date(s).getTime();
-      return Number.isFinite(ms) ? ms : 0;
-    };
-
-    const fetchTask = Promise.all(
-      uniqueIds.map(async (pid) => {
-        try {
-          const snap = await getDoc(doc(firestore, getCollectionName('products'), String(pid)));
-          if (!snap.exists()) return;
-          const rData = snap.data() as any;
-          if (!rData || rData.stock === undefined) return;
-          const localRow = db.prepare('SELECT stock, updated_at, price_cost, price_unit, price_bulk FROM products WHERE id = ?').get(pid) as any;
-          if (!localRow) return;
-          const localMs = parseTs(localRow.updated_at);
-          const remoteMs = parseTs(rData.updated_at);
-          if (remoteMs > localMs) {
-            db.prepare(
-              'UPDATE products SET stock = ?, price_cost = COALESCE(?, price_cost), price_unit = COALESCE(?, price_unit), price_bulk = COALESCE(?, price_bulk), updated_at = ? WHERE id = ?'
-            ).run(
-              Number(rData.stock),
-              rData.price_cost !== undefined ? Number(rData.price_cost) : null,
-              rData.price_unit !== undefined ? Number(rData.price_unit) : null,
-              rData.price_bulk !== undefined ? Number(rData.price_bulk) : null,
-              String(rData.updated_at),
-              pid
-            );
-          }
-        } catch (_) {}
-      })
-    );
-    const timeoutTask = new Promise<void>((resolve) => setTimeout(resolve, 2500));
-    await Promise.race([fetchTask, timeoutTask]);
-  } catch (_) {}
+export async function syncSpecificProductsFromCloud(_productIds: number[]): Promise<void> {
+  return;
 }
 
 // List of tables that are append-only to avoid full collection scans & rewrites on sync
@@ -1204,30 +1162,10 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
 
     if (!isPopulated) {
       if (hasLocalUserData) {
-        console.log("[Sync] Initializing cloud database with local records...");
-        await pushAllLocalToFirestore();
-        await setDoc(metaRef, { 
-          initialized: true, 
-          initializedAt: new Date().toISOString(),
-          _tx_hash: 'sync_metadata_init',
-          _tx_timestamp: new Date().toISOString()
-        });
+        console.warn("[Sync] Remote cloud database appears uninitialized while local has data. Skipping automatic bulk push; use manual admin sync if intended.");
         return;
-      } else {
-        await setDoc(metaRef, { 
-          initialized: true, 
-          initializedAt: new Date().toISOString(),
-          _tx_hash: 'sync_metadata_init',
-          _tx_timestamp: new Date().toISOString()
-        });
       }
-    } else if (!metaDoc.exists()) {
-      await setDoc(metaRef, { 
-        initialized: true, 
-        initializedAt: new Date().toISOString(),
-        _tx_hash: 'sync_metadata_init',
-        _tx_timestamp: new Date().toISOString()
-      });
+      return;
     }
 
     let updatedTableCount = 0;
@@ -1603,8 +1541,23 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                 const localUpdated = parseNormalizedTimestampMs(localUpdatedStr);
                 const remoteUpdated = parseNormalizedTimestampMs(data.updated_at);
 
-                // Monotonic Chronological Guard: an older remote doc NEVER overwrites a newer local record, even under forceOverwrite
-                if (localProd && localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated)) {
+                // Never overwrite existing local product stock during routine background/fast pull
+                if (!forceOverwrite && localProd) {
+                  if (localStock !== undefined) {
+                    data.stock = localStock;
+                  }
+                  if (localUpdated > 0 && (remoteUpdated === 0 || localUpdated >= remoteUpdated)) {
+                    data.name = localProd.name;
+                    data.category = localProd.category;
+                    data.sku = localProd.sku;
+                    data.price_unit = Number(localProd.price_unit ?? data.price_unit ?? 0);
+                    data.price_bulk = Number(localProd.price_bulk ?? data.price_bulk ?? 0);
+                    data.price_cost = Number(localProd.price_cost ?? data.price_cost ?? 0);
+                    data.stock_alarm = Number(localProd.stock_alarm ?? data.stock_alarm ?? 5);
+                    if (localProd.image !== undefined) data.image = localProd.image;
+                    if (localUpdatedStr) data.updated_at = localUpdatedStr;
+                  }
+                } else if (localProd && localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated)) {
                   data.name = localProd.name;
                   data.category = localProd.category;
                   data.sku = localProd.sku;
@@ -1659,7 +1612,12 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                   (entry: any) => entry?.netCash && entry.netCash[String(sellerIdNum)] !== undefined
                 );
 
-                if (localSettleMs > remoteSettleMs && localBal !== undefined && !isNaN(localBal)) {
+                // Never overwrite existing local cash balance during routine pull
+                if (!forceOverwrite && localBal !== undefined && !isNaN(localBal)) {
+                  data.current_balance = localBal;
+                  if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
+                  if (localUpdatedStr) data.updated_at = localUpdatedStr;
+                } else if (localSettleMs > remoteSettleMs && localBal !== undefined && !isNaN(localBal)) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;
@@ -1733,23 +1691,10 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                 const settingsRate = (localRateRow && localRateRow.value && !isNaN(parseFloat(localRateRow.value))) ? parseFloat(localRateRow.value) : null;
                 const localVal = (auditRate && auditRate > 0 && auditRate !== 6.96) ? auditRate : (settingsRate || 6.96);
 
-                // Shield 1: If incoming remote rate is 6.96 or invalid, but local has a valid custom rate (e.g. 13, 8.5, etc.),
-                // NEVER let the remote default 6.96 stomp on the user's custom rate!
+                // Shield 1: If incoming remote rate is 6.96 or invalid, but local has a valid custom rate,
+                // NEVER let the remote default 6.96 stomp on the user's custom rate (and never auto-write to cloud)
                 if (!isNaN(remoteVal) && remoteVal === 6.96 && !isNaN(localVal) && localVal > 0 && localVal !== 6.96) {
                   console.log(`[Sync ExchangeRate Shield] Retaining local custom exchange rate of ${localVal} Bs. over remote default 6.96.`);
-                  // Also heal remote Firestore in background so Firestore doesn't hold the stale 6.96
-                  try {
-                    const validation = validateFirestoreWriteOperation(
-                      'settings',
-                      'exchange_rate',
-                      'UPDATE',
-                      { key: 'exchange_rate', value: String(localVal), updated_at: new Date().toISOString() },
-                      SYSTEM_SYNC_USER
-                    );
-                    setDoc(doc(firestore, getCollectionName('settings'), 'exchange_rate'), validation.enrichedPayload)
-                      .then(() => confirmFirestoreWriteInLedger([validation.txHash]))
-                      .catch(() => {});
-                  } catch (_) {}
                   continue;
                 }
 
