@@ -429,7 +429,7 @@ export default function PermissionsConsole() {
                 
                 {/* Formulario de Alta y Configuración Granular (Izquierda) */}
                 <div className="lg:col-span-8 flex flex-col gap-5">
-                  <form onSubmit={handleSubmit} className="bg-white dark:bg-[#0c111e] rounded-2xl border border-slate-200/80 dark:border-slate-850/40 p-6 flex flex-col gap-5 shadow-xs">
+                  <form onSubmit={handleSubmit} autoComplete="off" className="bg-white dark:bg-[#0c111e] rounded-2xl border border-slate-200/80 dark:border-slate-850/40 p-6 flex flex-col gap-5 shadow-xs">
                     
                     <div className="flex justify-between items-center pb-3 border-b border-slate-100 dark:border-slate-850/60">
                         <h2 className="text-xs font-black uppercase tracking-widest text-slate-800 dark:text-white flex items-center gap-2">
@@ -462,6 +462,7 @@ export default function PermissionsConsole() {
                             <input
                                 type="text"
                                 required
+                                autoComplete="off"
                                 disabled={!!editingUser}
                                 placeholder="Ej: roby_vendedor"
                                 value={username}
@@ -477,6 +478,7 @@ export default function PermissionsConsole() {
                             <input
                                 type="password"
                                 required={!editingUser}
+                                autoComplete="new-password"
                                 placeholder="••••••••"
                                 value={password}
                                 onChange={e => setPassword(e.target.value)}

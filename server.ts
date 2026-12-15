@@ -26,7 +26,7 @@ import {
 } from "./database.ts";
 import { hashPassword, verifyPassword, isPasswordHashed, getJwtSecret } from "./authSecurity.ts";
 import { normalizeProductName } from "./src/utils/productUtils.ts";
-import { pullFirestoreToLocal, pushLocalToFirestore, startPeriodicLedgerReconciliation, syncAfterWrite, pushAllLocalToFirestore, firestore, clearAllFirestoreAndLocalData, recordDeletion, deleteFromFirestore, reconcileCatalogStockWithLedger, getCollectionName, getSyncDeduplicationStats, shouldPushRecordToCloud, ensureCloudHydrated, syncSpecificProductsFromCloud, getCloudConnectionStatus, lastSyncedDigestCache } from "./firebaseSync.ts";
+import { pullFirestoreToLocal, pushLocalToFirestore, startPeriodicLedgerReconciliation, syncAfterWrite, pushAllLocalToFirestore, firestore, clearAllFirestoreAndLocalData, recordDeletion, deleteFromFirestore, reconcileCatalogStockWithLedger, getCollectionName, getSyncDeduplicationStats, shouldPushRecordToCloud, ensureCloudHydrated, syncUsersFromFirestore, syncSpecificProductsFromCloud, getCloudConnectionStatus, lastSyncedDigestCache } from "./firebaseSync.ts";
 import { runAtomicCloudOperation } from "./atomicOperation.ts";
 import { getProductForensicTimeline, auditEntireCatalog, searchProductsForAudit, generateForensicMarkdownReport, getAvailableAuditPeriods, auditDatabaseByPeriod, reconcileProductDiscrepancy } from "./forensicAuditEngine.ts";
 import { requestContextStorage, getRecentFirestoreLedger, getFirestoreLedgerStats, validateFirestoreWriteOperation, type UserContext } from "./firestoreIntegrityMiddleware.ts";
@@ -522,7 +522,115 @@ async function startServer() {
     if (hasValidSupervisorToken(req)) return false;
 
     // Server-authoritative global Kiosk lock: cannot be bypassed by clearing localStorage or omitting headers
-    return getGlobalKioskModeEnabled();
+    if (getGlobalKioskModeEnabled()) return true;
+
+    // Server-authoritative restricted seller Kiosk lock (matches frontend AppContext isKioskLocked rule)
+    const verifiedUser = (req as any).verifiedUser;
+    if (verifiedUser) {
+      const role = String(verifiedUser.role || '').toLowerCase();
+      if (role === 'vendedor' && !isMainAdmin(verifiedUser)) {
+        let perms: Record<string, any> = {};
+        try {
+          perms = typeof verifiedUser.permissions === 'string'
+            ? JSON.parse(verifiedUser.permissions || '{}')
+            : (verifiedUser.permissions || {});
+        } catch {
+          perms = {};
+        }
+        if (!perms.view_inventory && !perms.access_admin_panel) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  };
+
+  const parseNormalizedTimestampMs = (raw: any): number => {
+    if (!raw) return 0;
+    const s = String(raw).trim();
+    if (!s) return 0;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+      const ms = new Date(s.replace(' ', 'T') + 'Z').getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    const ms = new Date(s).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  };
+
+  const getSellerActivePeriodCutoff = (sellerId: number): { cutoffIso: string | null; cutoffMs: number; settledSaleIds: Set<number> } => {
+    let cutoffIso: string | null = null;
+    let cutoffMs = 0;
+    const settledSaleIds = new Set<number>();
+
+    try {
+      const acc = db.prepare('SELECT last_settlement_at FROM cash_accounts WHERE seller_id = ?').get(sellerId) as any;
+      if (acc?.last_settlement_at) {
+        const ms = parseNormalizedTimestampMs(acc.last_settlement_at);
+        if (ms > cutoffMs) {
+          cutoffMs = ms;
+          cutoffIso = String(acc.last_settlement_at);
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const settlements = db.prepare('SELECT period_end, created_at, sale_ids FROM cash_settlements WHERE seller_id = ?').all(sellerId) as any[];
+      for (const s of settlements) {
+        const candidateIso = s.period_end || s.created_at;
+        const ms = parseNormalizedTimestampMs(candidateIso);
+        if (ms > cutoffMs) {
+          cutoffMs = ms;
+          cutoffIso = String(candidateIso);
+        }
+        if (s.sale_ids) {
+          try {
+            const parsed = JSON.parse(String(s.sale_ids));
+            if (Array.isArray(parsed)) {
+              for (const sid of parsed) {
+                const n = Number(sid);
+                if (Number.isFinite(n) && n > 0) settledSaleIds.add(n);
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const settledMovs = db.prepare("SELECT sale_id FROM cash_movements WHERE seller_id = ? AND sale_id IS NOT NULL AND status = 'liquidado'").all(sellerId) as any[];
+      for (const m of settledMovs) {
+        const n = Number(m.sale_id);
+        if (Number.isFinite(n) && n > 0) settledSaleIds.add(n);
+      }
+    } catch (_) {}
+
+    return { cutoffIso, cutoffMs, settledSaleIds };
+  };
+
+  const isSaleActiveForKioskSeller = (
+    sale: { id?: number | null; user_id?: number | null; created_at?: string | null; cierre_id?: number | null } | null | undefined,
+    sellerId: number,
+    periodState?: { cutoffIso: string | null; cutoffMs: number; settledSaleIds: Set<number> }
+  ): boolean => {
+    if (!sale || !Number.isFinite(sellerId) || sellerId <= 0) return false;
+    if (Number(sale.user_id) !== Number(sellerId)) return false;
+    if (sale.cierre_id !== null && sale.cierre_id !== undefined) return false;
+
+    const state = periodState || getSellerActivePeriodCutoff(sellerId);
+    const saleIdNum = Number(sale.id);
+    if (Number.isFinite(saleIdNum) && saleIdNum > 0 && state.settledSaleIds.has(saleIdNum)) {
+      return false;
+    }
+
+    if (state.cutoffMs > 0) {
+      const saleMs = parseNormalizedTimestampMs(sale.created_at);
+      if (saleMs > 0 && saleMs <= state.cutoffMs) {
+        return false;
+      }
+    }
+
+    return true;
   };
 
   const KIOSK_FORBIDDEN_STOCK_PERMISSIONS = new Set([
@@ -961,15 +1069,30 @@ async function startServer() {
   });
 
   // REST API: Authentication & Roles
-  app.post("/api/auth/login", loginLimiter, (req, res) => {
-    const { username, password } = req.body;
+  app.post("/api/auth/login", loginLimiter, async (req, res) => {
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const username = rawUsername;
     if (!username || !password) {
       return res.status(400).json({ error: "Nombre de usuario y contraseña requeridos" });
     }
 
     try {
-      const user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(username) as any;
-      if (user && verifyPassword(password, user.password)) {
+      let user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(username) as any;
+      let isValidLogin = Boolean(user && verifyPassword(password, user.password));
+
+      // If local credential check fails in production, refresh the small `users` table from Cloud Firestore once (with cooldown)
+      if (!isValidLogin && !isCurrentContextSandbox() && process.env.NODE_ENV !== 'test') {
+        try {
+          const syncRes = await syncUsersFromFirestore({ force: false, timeoutMs: 4000 });
+          if (syncRes.synced) {
+            user = db.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE').get(username) as any;
+            isValidLogin = Boolean(user && verifyPassword(password, user.password));
+          }
+        } catch (_) {}
+      }
+
+      if (user && isValidLogin) {
         // Transparent migration: If stored password was in legacy plaintext, automatically upgrade to scrypt hash
         if (!isPasswordHashed(user.password)) {
           try {
@@ -7519,15 +7642,32 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // REST API: Sales Operation
   app.get("/api/sales", (req, res) => {
     try {
-      const { startDate, endDate, limit, offset, lazy, kiosk_own_today } = req.query as { startDate?: string; endDate?: string; limit?: string; offset?: string; lazy?: string; kiosk_own_today?: string };
-      const isKioskRestricted = kiosk_own_today === 'true' || kiosk_own_today === '1' || isKioskLockedRequest(req);
+      const { startDate, endDate, limit, offset, lazy, kiosk_own_today, kiosk_active_period } = req.query as {
+        startDate?: string;
+        endDate?: string;
+        limit?: string;
+        offset?: string;
+        lazy?: string;
+        kiosk_own_today?: string;
+        kiosk_active_period?: string;
+      };
+      const isKioskRestricted =
+        kiosk_own_today === 'true' ||
+        kiosk_own_today === '1' ||
+        kiosk_active_period === 'true' ||
+        kiosk_active_period === '1' ||
+        isKioskLockedRequest(req);
       const verifiedUser = (req as any).verifiedUser;
       const verifiedRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdminOrPropietario = !isKioskRestricted && !!(verifiedUser && (
         isMainAdmin(verifiedUser) ||
         ['admin', 'administrador', 'propietario'].includes(verifiedRole)
       ));
-      const userId = verifiedUser ? verifiedUser.id : null;
+      const userId = verifiedUser ? Number(verifiedUser.id) : null;
+
+      if (isKioskRestricted && (!verifiedUser || !userId)) {
+        return res.status(401).json({ error: "Sesión requerida." });
+      }
       
       let viewOwnSalesOnly = isKioskRestricted;
       if (!isAdminOrPropietario) {
@@ -7572,7 +7712,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       let conditions: string[] = [];
       let params: any[] = [];
       
-      if (startDate && endDate) {
+      if (startDate && endDate && !isKioskRestricted) {
+        conditions.push(` substr(s.created_at, 1, 10) >= date(?) AND substr(s.created_at, 1, 10) <= date(?) `);
+        params.push(startDate, endDate);
+      } else if (startDate && endDate && isKioskRestricted && kiosk_active_period !== 'true' && kiosk_active_period !== '1') {
         conditions.push(` substr(s.created_at, 1, 10) >= date(?) AND substr(s.created_at, 1, 10) <= date(?) `);
         params.push(startDate, endDate);
       }
@@ -7580,6 +7723,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       if (viewOwnSalesOnly && userId) {
         conditions.push(` s.user_id = ? `);
         params.push(Number(userId));
+      }
+
+      if (isKioskRestricted) {
+        conditions.push(` s.cierre_id IS NULL `);
       }
       
       if (conditions.length > 0) {
@@ -7592,6 +7739,25 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       
       const limitVal = limit ? Number(limit) : null;
       const offsetVal = offset ? Number(offset) : 0;
+
+      // In Kiosk Mode: strictly restrict sales to the seller's active unsettled period (never showing liquidated sales)
+      if (isKioskRestricted && userId) {
+        const periodState = getSellerActivePeriodCutoff(userId);
+        const allOwnCandidateSales = db.prepare(query).all(...params) as any[];
+        const activeSales = allOwnCandidateSales.filter((sale) => isSaleActiveForKioskSeller(sale, userId, periodState));
+        const totalCount = activeSales.length;
+        const pagedSales = limitVal !== null ? activeSales.slice(offsetVal, offsetVal + limitVal) : activeSales;
+
+        if (lazy === 'true') {
+          return res.json({
+            sales: pagedSales,
+            total: totalCount,
+            has_more: limitVal !== null ? (offsetVal + pagedSales.length < totalCount) : false,
+            active_period_start: periodState.cutoffIso
+          });
+        }
+        return res.json(pagedSales);
+      }
 
       if (limitVal !== null) {
         const countParams = [...params];
@@ -7657,6 +7823,12 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(403).json({ error: "No tienes autorización para consultar comprobantes de venta pertenecientes a otros vendedores." });
       }
 
+      if (isKioskReq) {
+        if (!verifiedUser || !isSaleActiveForKioskSeller(sale, Number(verifiedUser.id))) {
+          return res.status(403).json({ error: "En Modo Kiosco solo puedes consultar tickets de tu periodo activo sin liquidar." });
+        }
+      }
+
       res.json(sale);
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -7671,12 +7843,17 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser)));
 
     try {
-      const parentSale = db.prepare('SELECT user_id FROM sales WHERE id = ?').get(id) as any;
+      const parentSale = db.prepare('SELECT id, user_id, created_at, cierre_id FROM sales WHERE id = ?').get(id) as any;
       if (!parentSale) {
         return res.status(404).json({ error: "Venta no encontrada." });
       }
       if (!isAdmin && verifiedUser && parentSale.user_id && Number(parentSale.user_id) !== Number(verifiedUser.id)) {
         return res.status(403).json({ error: "No tienes autorización para consultar los artículos de ventas de otros vendedores." });
+      }
+      if (isKioskReq) {
+        if (!verifiedUser || !isSaleActiveForKioskSeller(parentSale, Number(verifiedUser.id))) {
+          return res.status(403).json({ error: "En Modo Kiosco solo puedes consultar tickets de tu periodo activo sin liquidar." });
+        }
       }
 
       const isAuthorizedCostViewer = !isKioskReq && !!(verifiedUser && (
@@ -7706,16 +7883,22 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/sales/:id/returns", (req, res) => {
     const { id } = req.params;
     const verifiedUser = (req as any).verifiedUser;
+    const isKioskReq = isKioskLockedRequest(req);
     const verifiedRole = String(verifiedUser?.role || '').toLowerCase();
-    const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser));
+    const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(verifiedRole) || isMainAdmin(verifiedUser)));
 
     try {
-      const parentSale = db.prepare('SELECT user_id FROM sales WHERE id = ?').get(id) as any;
+      const parentSale = db.prepare('SELECT id, user_id, created_at, cierre_id FROM sales WHERE id = ?').get(id) as any;
       if (!parentSale) {
         return res.status(404).json({ error: "Venta no encontrada." });
       }
       if (!isAdmin && verifiedUser && parentSale.user_id && Number(parentSale.user_id) !== Number(verifiedUser.id)) {
         return res.status(403).json({ error: "No tienes autorización para consultar devoluciones de ventas de otros vendedores." });
+      }
+      if (isKioskReq) {
+        if (!verifiedUser || !isSaleActiveForKioskSeller(parentSale, Number(verifiedUser.id))) {
+          return res.status(403).json({ error: "En Modo Kiosco solo puedes consultar devoluciones de tu periodo activo sin liquidar." });
+        }
       }
 
       const returns = db.prepare(`
@@ -7740,6 +7923,31 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
       const ownOnly = isKioskReq || (!isAdmin && userPerms.view_own_sales_only !== false && !userPerms.view_reports);
+
+      if (isKioskReq) {
+        if (!verifiedUser?.id) {
+          return res.status(401).json({ error: "Sesión requerida." });
+        }
+        const sellerId = Number(verifiedUser.id);
+        const periodState = getSellerActivePeriodCutoff(sellerId);
+        const ownReturns = db.prepare(`
+          SELECT sr.*, s.created_at as original_sale_date, s.total as original_sale_total, s.user_id as parent_user_id, s.cierre_id as parent_cierre_id
+          FROM sale_returns sr
+          LEFT JOIN sales s ON sr.sale_id = s.id
+          WHERE s.user_id = ?
+          ORDER BY sr.id DESC
+          LIMIT 200
+        `).all(sellerId) as any[];
+        const activeReturns = ownReturns
+          .filter((r) => isSaleActiveForKioskSeller({
+            id: r.sale_id,
+            user_id: r.parent_user_id,
+            created_at: r.original_sale_date,
+            cierre_id: r.parent_cierre_id
+          }, sellerId, periodState))
+          .map(({ parent_user_id, parent_cierre_id, ...rest }) => rest);
+        return res.json(activeReturns);
+      }
 
       const returns = ownOnly && verifiedUser?.id
         ? db.prepare(`
@@ -12285,6 +12493,21 @@ DIRECTIVAS CRÍTICAS:
       }
       const status = [];
       for (const u of users) {
+        if (isKioskReq) {
+          const periodState = getSellerActivePeriodCutoff(Number(u.id));
+          const candidateSales = db.prepare("SELECT id, user_id, created_at, cierre_id, total, currency, exchange_rate FROM sales WHERE user_id = ? AND cierre_id IS NULL").all(u.id) as any[];
+          const activeTotal = candidateSales
+            .filter((s) => isSaleActiveForKioskSeller(s, Number(u.id), periodState))
+            .reduce((sum, s) => sum + (s.currency === 'USD' ? Number(s.total || 0) * Number(s.exchange_rate || 1) : Number(s.total || 0)), 0);
+          status.push({
+            user_id: u.id,
+            username: u.username,
+            role: u.role,
+            accumulated: activeTotal,
+            totalClosed: 0
+          });
+          continue;
+        }
         // Current/active (unclosed) accrued sales
         const accumulatedResult = db.prepare("SELECT COALESCE(SUM(CASE WHEN currency = 'USD' THEN total * exchange_rate ELSE total END), 0) as total FROM sales WHERE user_id = ? AND cierre_id IS NULL").get(u.id) as any;
         // Total of all previously closed boxes
@@ -12322,13 +12545,18 @@ DIRECTIVAS CRÍTICAS:
     }
 
     try {
-      const sales = db.prepare(`
+      let sales = db.prepare(`
         SELECT s.*, c.name as client_name
         FROM sales s
         LEFT JOIN clients c ON c.id = s.client_id
         WHERE s.user_id = ? AND s.cierre_id IS NULL
         ORDER BY s.created_at DESC
       `).all(targetUserId) as any[];
+
+      if (isKioskReq) {
+        const periodState = getSellerActivePeriodCutoff(targetUserId);
+        sales = sales.filter((sale) => isSaleActiveForKioskSeller(sale, targetUserId, periodState));
+      }
 
       const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
       const canViewCosts = !isKioskReq && (isAdmin || !!userPerms.view_costs || !!userPerms.financial_reports);
@@ -12443,8 +12671,11 @@ DIRECTIVAS CRÍTICAS:
     try {
       const verifiedUser = (req as any).verifiedUser;
       const isKioskReq = isKioskLockedRequest(req);
+      if (isKioskReq) {
+        return res.status(403).json({ error: "El historial de cierres y liquidaciones está restringido en Modo Kiosco." });
+      }
       const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const isAdmin = Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
       let cierres: any[] = [];
       if (isAdmin) {
         cierres = db.prepare('SELECT * FROM caja_cierres ORDER BY closed_at DESC').all() as any[];
@@ -12464,8 +12695,11 @@ DIRECTIVAS CRÍTICAS:
     try {
       const verifiedUser = (req as any).verifiedUser;
       const isKioskReq = isKioskLockedRequest(req);
+      if (isKioskReq) {
+        return res.status(403).json({ error: "El historial de cierres y liquidaciones está restringido en Modo Kiosco." });
+      }
       const uRole = String(verifiedUser?.role || '').toLowerCase();
-      const isAdmin = !isKioskReq && Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
+      const isAdmin = Boolean(verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser)));
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
       const canViewCosts = !isKioskReq && (isAdmin || !!userPerms.view_costs || !!userPerms.view_purchase_prices);
 
@@ -13716,13 +13950,22 @@ DIRECTIVAS CRÍTICAS:
       // Trigger self-healing first for this seller to ensure correct movements are loaded!
       selfHealCashAccounts(sellerId);
 
-      const movements = db.prepare(`
-        SELECT m.*, s.total as sale_total, s.discount as sale_discount, s.payment_method as sale_payment, s.exchange_rate as sale_exchange_rate
-        FROM cash_movements m
-        LEFT JOIN sales s ON m.sale_id = s.id
-        WHERE m.seller_id = ?
-        ORDER BY m.created_at DESC
-      `).all(sellerId);
+      // In Kiosk Mode: return strictly pending movements of the active unsettled period (never liquidated history)
+      const movements = isKioskReq
+        ? db.prepare(`
+            SELECT m.*, s.total as sale_total, s.discount as sale_discount, s.payment_method as sale_payment, s.exchange_rate as sale_exchange_rate
+            FROM cash_movements m
+            LEFT JOIN sales s ON m.sale_id = s.id
+            WHERE m.seller_id = ? AND m.status = 'pendiente'
+            ORDER BY m.created_at DESC
+          `).all(sellerId)
+        : db.prepare(`
+            SELECT m.*, s.total as sale_total, s.discount as sale_discount, s.payment_method as sale_payment, s.exchange_rate as sale_exchange_rate
+            FROM cash_movements m
+            LEFT JOIN sales s ON m.sale_id = s.id
+            WHERE m.seller_id = ?
+            ORDER BY m.created_at DESC
+          `).all(sellerId);
       res.json(movements);
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -13962,8 +14205,11 @@ DIRECTIVAS CRÍTICAS:
         return res.status(401).json({ error: "Sesión requerida." });
       }
       const isKioskReq = isKioskLockedRequest(req);
+      if (isKioskReq) {
+        return res.status(403).json({ error: "Las liquidaciones históricas están restringidas en Modo Kiosco." });
+      }
       const uRole = String(verifiedUser.role || '').toLowerCase();
-      const isAdmin = !isKioskReq && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
+      const isAdmin = ['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser);
       const userId = Number(verifiedUser.id || 0);
 
       let settlements;
@@ -15409,6 +15655,10 @@ Responde de forma sumamente atenta, con alta proactividad, y con precisión mate
           try {
             console.log("[Sync] Hydrating production SQLite database (gtr_pos.db) from Cloud Firestore (Single Source of Truth)...");
             await ensureCloudHydrated(15000);
+            const userSyncRes = await syncUsersFromFirestore({ force: true, timeoutMs: 8000 });
+            if (userSyncRes.synced) {
+              console.log(`[Sync] Startup user credentials synced from Cloud Firestore (${userSyncRes.count} accounts).`);
+            }
             console.log("[Sync] Startup Cloud-Authority hydration and ledger reconciliation completed.");
 
             // Ensure sandbox database is also initialized from verified production database if empty/outdated

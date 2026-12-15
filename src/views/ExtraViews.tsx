@@ -257,6 +257,7 @@ export function HistorialVentasView() {
     const [loading, setLoading] = useState(false);
     const [loadingMore, setLoadingMore] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [activePeriodStart, setActivePeriodStart] = useState<string | null>(null);
     
     // Set default date range preset to last week (7 days) for high-performance lazy loading
     const [dateRange, setDateRange] = useState<DateRange>(() => {
@@ -297,10 +298,7 @@ export function HistorialVentasView() {
             const currentOffset = append ? salesOffset + SALES_LIMIT : 0;
             let url = `/api/sales?lazy=true&limit=${SALES_LIMIT}&offset=${currentOffset}`;
             if (isKioskLocked) {
-                const now = new Date();
-                const pad = (n: number) => String(n).padStart(2, '0');
-                const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-                url += `&startDate=${todayStr}&endDate=${todayStr}&kiosk_own_today=true`;
+                url += `&kiosk_active_period=true`;
             } else if (dateRange.preset !== 'all' && dateRange.startDate && dateRange.endDate) {
                 url += `&startDate=${dateRange.startDate}&endDate=${dateRange.endDate}`;
             }
@@ -315,6 +313,9 @@ export function HistorialVentasView() {
                     setSales(data.sales);
                 }
                 setHasMoreSales(data.has_more);
+                if (isKioskLocked) {
+                    setActivePeriodStart(data.active_period_start || null);
+                }
             } else {
                 throw new Error("No se pudo cargar la información de ventas.");
             }
@@ -342,6 +343,11 @@ export function HistorialVentasView() {
                 if (window.innerWidth < 1024) {
                     setShowDetailModal(true);
                 }
+            } else if (res.status === 403 && isKioskLocked) {
+                setSelectedSale(null);
+                setShowDetailModal(false);
+                showNotification?.("Este ticket pertenece a un periodo de caja ya liquidado.", "info");
+                loadSales();
             }
         } catch (e) {
             console.error(e);
@@ -1156,9 +1162,12 @@ export function HistorialVentasView() {
                 {/* Actions Toolbar */}
                 <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">
                     {isKioskLocked ? (
-                        <div className="px-3.5 py-2 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-amber-600 dark:text-amber-400 text-xs font-extrabold uppercase tracking-wider flex items-center gap-2">
+                        <div
+                            className="px-3.5 py-2 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-amber-600 dark:text-amber-400 text-xs font-extrabold uppercase tracking-wider flex items-center gap-2"
+                            title={activePeriodStart ? `Ventas activas desde el último reseteo: ${new Date(activePeriodStart).toLocaleString('es-BO')}` : 'Ventas del periodo activo sin liquidar'}
+                        >
                             <ShieldAlert size={14} />
-                            <span>Turno Actual • @{user?.username || 'Cajero'}</span>
+                            <span>Caja Activa • @{user?.username || 'Cajero'}</span>
                         </div>
                     ) : (
                         <DateRangePicker 
@@ -1187,13 +1196,13 @@ export function HistorialVentasView() {
                     <div className="bg-white dark:bg-[#0c111e] p-3.5 sm:p-4 rounded-2xl border border-slate-200/80 dark:border-slate-850 shadow-xs flex flex-col justify-between">
                         <div className="flex items-center gap-1.5 mb-1">
                             <span className="w-2 h-2 rounded-full bg-sky-500 shrink-0"></span>
-                            <span className="text-[9px] uppercase font-bold tracking-wider text-slate-400 truncate">Mis Ventas del Turno</span>
+                            <span className="text-[9px] uppercase font-bold tracking-wider text-slate-400 truncate">Mis Ventas Sin Liquidar</span>
                         </div>
                         <div className="flex items-baseline gap-1 my-0.5">
                             <span className="text-sm sm:text-base font-black text-sky-600 dark:text-sky-400 font-mono tracking-tight whitespace-nowrap">
                                 {transactionsCount}
                             </span>
-                            <span className="text-[10px] font-bold text-slate-400">tickets emitidos hoy</span>
+                            <span className="text-[10px] font-bold text-slate-400">tickets en caja activa</span>
                         </div>
                     </div>
                     <div className="bg-white dark:bg-[#0c111e] p-3.5 sm:p-4 rounded-2xl border border-slate-200/80 dark:border-slate-850 shadow-xs flex flex-col justify-between">
@@ -1205,7 +1214,7 @@ export function HistorialVentasView() {
                             <span className="text-sm sm:text-base font-black text-indigo-600 dark:text-indigo-400 font-mono tracking-tight whitespace-nowrap">
                                 {totalItemsCount}
                             </span>
-                            <span className="text-[10px] font-bold text-slate-400">unidades en mi turno</span>
+                            <span className="text-[10px] font-bold text-slate-400">unidades en caja activa</span>
                         </div>
                     </div>
                 </div>
@@ -1822,6 +1831,7 @@ export function HistorialVentasView() {
                                 <div className="flex flex-col gap-2">
                                     <span className="text-[9px] font-extrabold uppercase tracking-widest text-[#2563eb] mb-1">Ítems Detallados</span>
                                     <div className="border border-slate-150 dark:border-slate-850/60 rounded-2xl overflow-hidden bg-white dark:bg-[#070a11]">
+                                        <div className="overflow-x-auto">
                                         <table className="w-full text-left">
                                             <thead>
                                                 <tr className="bg-slate-50 dark:bg-[#0c111e] border-b border-slate-150 dark:border-slate-850 text-[9px] font-bold text-slate-400 uppercase tracking-wider">
@@ -1844,15 +1854,16 @@ export function HistorialVentasView() {
                                                                 {item.category || "Generales"}
                                                             </span>
                                                         </td>
-                                                        <td className="p-3 text-right font-mono">{selectedSale.currency === 'USD' ? '$' : 'Bs.'} {item.price.toFixed(2)}</td>
-                                                        <td className="p-3 text-center font-mono font-extrabold text-slate-400">{item.quantity} pz</td>
-                                                        <td className="p-3 text-right font-mono font-black text-slate-800 dark:text-slate-100">
+                                                        <td className="p-3 text-right font-mono whitespace-nowrap">{selectedSale.currency === 'USD' ? '$' : 'Bs.'} {item.price.toFixed(2)}</td>
+                                                        <td className="p-3 text-center font-mono font-extrabold text-slate-400 whitespace-nowrap">{item.quantity} pz</td>
+                                                        <td className="p-3 text-right font-mono font-black text-slate-800 dark:text-slate-100 whitespace-nowrap">
                                                             {selectedSale.currency === 'USD' ? '$' : 'Bs.'} {(item.price * item.quantity).toFixed(2)}
                                                         </td>
                                                     </tr>
                                                 ))}
                                             </tbody>
                                         </table>
+                                        </div>
                                     </div>
                                 </div>
 

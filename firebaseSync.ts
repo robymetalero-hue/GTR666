@@ -284,6 +284,149 @@ export async function ensureCloudHydrated(timeoutMs: number = 6000): Promise<voi
   await Promise.race([initialCloudHydrationPromise, timeoutGuard]);
 }
 
+const USERS_SYNC_COOLDOWN_MS = 10000;
+const usersSyncStateByEnv: Record<'prod' | 'sandbox', { lastTimestamp: number; inFlight: Promise<{ synced: boolean; count: number }> | null }> = {
+  prod: { lastTimestamp: 0, inFlight: null },
+  sandbox: { lastTimestamp: 0, inFlight: null }
+};
+
+/**
+ * Lightweight, quota-efficient sync strictly for the `users` table (credentials, roles, permissions).
+ * Never reads or modifies products, stock, sales, or cash tables.
+ */
+export async function syncUsersFromFirestore(options?: { force?: boolean; timeoutMs?: number }): Promise<{ synced: boolean; count: number }> {
+  const force = Boolean(options?.force);
+  const timeoutMs = Math.max(1000, Number(options?.timeoutMs) || 5000);
+  const isSandboxCtx = isCurrentContextSandbox();
+  const envKey: 'prod' | 'sandbox' = isSandboxCtx ? 'sandbox' : 'prod';
+
+  if (!firestore || checkQuota()) {
+    return { synced: false, count: 0 };
+  }
+
+  const state = usersSyncStateByEnv[envKey];
+  if (state.inFlight) {
+    return state.inFlight;
+  }
+
+  if (!force && Date.now() - state.lastTimestamp < USERS_SYNC_COOLDOWN_MS) {
+    return { synced: false, count: 0 };
+  }
+
+  const runSync = (async (): Promise<{ synced: boolean; count: number }> => {
+    try {
+      const targetCollection = getCollectionName('users');
+      assertEnvironmentDatabaseIsolation(isSandboxCtx, targetCollection);
+      await ensureServerAuth(force);
+      if (!authAuthenticated) {
+        return { synced: false, count: 0 };
+      }
+
+      const fetchTask = getDocs(query(collection(firestore, targetCollection), limit(100)));
+      const timeoutTask = new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs));
+      const snapshot = await Promise.race([fetchTask, timeoutTask]);
+      if (!snapshot || snapshot.empty) {
+        state.lastTimestamp = Date.now();
+        return { synced: false, count: 0 };
+      }
+
+      let allowedColumns = new Set<string>();
+      try {
+        const info = db.pragma('table_info(users)') as any[];
+        allowedColumns = new Set(info.map((col) => String(col.name)));
+      } catch {
+        allowedColumns = new Set(['id', 'username', 'password', 'role', 'permissions', 'email']);
+      }
+
+      let deletedIdsSet = new Set<string>();
+      try {
+        const deletedRows = db.prepare("SELECT record_id FROM deleted_records WHERE table_name = 'users'").all() as any[];
+        deletedIdsSet = new Set(deletedRows.map((r) => String(r.record_id)));
+      } catch (_) {}
+
+      let syncedCount = 0;
+
+      const upsertTx = db.transaction(() => {
+        for (const docSnap of snapshot.docs) {
+          const rawData = docSnap.data();
+          if (!rawData || typeof rawData !== 'object') continue;
+          const docId = String(rawData.id !== undefined ? rawData.id : docSnap.id);
+          if (deletedIdsSet.has(docId)) continue;
+          if (!validateRemoteFirestoreDocument('users', rawData, docId)) continue;
+
+          const cleanUsername = typeof rawData.username === 'string' ? rawData.username.trim() : '';
+          const cleanPassword = typeof rawData.password === 'string' ? rawData.password.trim() : '';
+          if (!cleanUsername || !cleanPassword) continue;
+
+          const data: Record<string, any> = {};
+          for (const [k, v] of Object.entries(rawData)) {
+            if (!allowedColumns.has(k) || v === undefined) continue;
+            if (k === 'permissions' && v !== null && typeof v === 'object') {
+              data[k] = JSON.stringify(v);
+            } else {
+              data[k] = v;
+            }
+          }
+          if (data.id === undefined && /^\d+$/.test(docId)) {
+            data.id = Number(docId);
+          }
+          data.username = cleanUsername;
+          data.password = cleanPassword;
+
+          const keys = Object.keys(data);
+          if (keys.length === 0) continue;
+
+          const existingById = data.id !== undefined
+            ? (db.prepare('SELECT id FROM users WHERE id = ?').get(data.id) as any)
+            : null;
+
+          if (existingById) {
+            const updateKeys = keys.filter((k) => k !== 'id');
+            if (updateKeys.length > 0) {
+              const setSql = updateKeys.map((k) => `"${k}" = ?`).join(', ');
+              db.prepare(`UPDATE users SET ${setSql} WHERE id = ?`).run(...updateKeys.map((k) => data[k]), data.id);
+              syncedCount++;
+            }
+          } else {
+            const existingByName = db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(cleanUsername) as any;
+            if (existingByName) {
+              const updateKeys = keys.filter((k) => k !== 'id');
+              if (updateKeys.length > 0) {
+                const setSql = updateKeys.map((k) => `"${k}" = ?`).join(', ');
+                db.prepare(`UPDATE users SET ${setSql} WHERE id = ?`).run(...updateKeys.map((k) => data[k]), existingByName.id);
+                syncedCount++;
+              }
+            } else {
+              const colsSql = keys.map((k) => `"${k}"`).join(', ');
+              const phSql = keys.map(() => '?').join(', ');
+              db.prepare(`INSERT INTO users (${colsSql}) VALUES (${phSql})`).run(...keys.map((k) => data[k]));
+              syncedCount++;
+            }
+          }
+
+          try {
+            const pulledDigest = computeCanonicalRecordDigest('users', data);
+            lastSyncedDigestCache.set(`${targetCollection}:${docId}`, pulledDigest);
+          } catch (_) {}
+        }
+      });
+
+      upsertTx();
+      state.lastTimestamp = Date.now();
+      return { synced: syncedCount > 0, count: syncedCount };
+    } catch (err: any) {
+      handleSyncError(err, '[Sync Users]:');
+      state.lastTimestamp = Date.now();
+      return { synced: false, count: 0 };
+    } finally {
+      state.inFlight = null;
+    }
+  })();
+
+  state.inFlight = runSync;
+  return runSync;
+}
+
 /**
  * Disabled automatic pre-mutation overwrites from remote snapshots:
  * Stock and price changes may only be performed by explicit, audited human operations.

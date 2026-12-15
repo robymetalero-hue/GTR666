@@ -97,10 +97,24 @@ export default function CajasView() {
 
   const handleOpenTicketTrace = async (saleId: number) => {
     setTraceTicketId(saleId);
+    setTraceTicketDetails(null);
+    setTraceTicketItems([]);
     setLoadingTraceTicket(true);
     setShowTraceTicketModal(true);
     try {
-      const saleRes = await fetch(`/api/sales/${saleId}`);
+      const headers = getHeaders();
+      const [saleRes, itemsRes] = await Promise.all([
+        fetch(`/api/sales/${saleId}`, { headers }),
+        fetch(`/api/sales/${saleId}/items`, { headers })
+      ]);
+
+      if (saleRes.status === 403 || itemsRes.status === 403) {
+        setShowTraceTicketModal(false);
+        showNotification?.("Este ticket pertenece a un periodo de caja ya liquidado.", "info");
+        fetchAccounts();
+        return;
+      }
+
       if (saleRes.ok) {
         const saleData = await saleRes.json();
         setTraceTicketDetails(saleData);
@@ -108,10 +122,9 @@ export default function CajasView() {
         setTraceTicketDetails(null);
       }
 
-      const itemsRes = await fetch(`/api/sales/${saleId}/items`);
       if (itemsRes.ok) {
         const itemsData = await itemsRes.json();
-        setTraceTicketItems(itemsData);
+        setTraceTicketItems(Array.isArray(itemsData) ? itemsData : []);
       } else {
         setTraceTicketItems([]);
       }
@@ -145,10 +158,18 @@ export default function CajasView() {
   const [searchTerm, setSearchTerm] = useState('');
   const [sellerFilter, setSellerFilter] = useState('all');
 
-  // Load account status and historical liquidations
+  // Load account status and historical liquidations (never load historical liquidations in Kiosk Mode)
   useEffect(() => {
+    if (isKioskLocked) {
+      if (activeTab !== 'estado') {
+        setActiveTab('estado');
+      }
+      setSettlements([]);
+    }
     fetchAccounts();
-    fetchSettlements();
+    if (!isKioskLocked) {
+      fetchSettlements();
+    }
   }, [user, activeTab, isKioskLocked]);
 
   const getHeaders = () => {
@@ -217,6 +238,10 @@ export default function CajasView() {
   };
 
   const fetchSettlements = async () => {
+    if (isKioskLocked) {
+      setSettlements([]);
+      return;
+    }
     try {
       const res = await fetch(`/api/cash-settlements?user_role=${user?.role || ''}&user_id=${user?.id || ''}`, {
         headers: getHeaders()
@@ -472,7 +497,7 @@ export default function CajasView() {
             </button>
           )}
 
-          {/* Pestañas (Solo Admin/Propietario ve ambas, Vendedor también para consultar sus liquidaciones) */}
+          {/* Pestañas (Liquidaciones Históricas ocultas por completo en Modo Kiosco) */}
           <div className="flex gap-2 p-1 bg-slate-100 dark:bg-black/45 border border-slate-200/40 dark:border-slate-800/80 rounded-xl flex-1 sm:flex-none">
             <button
               onClick={() => setActiveTab('estado')}
@@ -483,19 +508,21 @@ export default function CajasView() {
               }`}
             >
               <UserCheck size={12} />
-              Estado de Cajas
+              {isKioskLocked ? 'Mi Caja Activa' : 'Estado de Cajas'}
             </button>
-            <button
-              onClick={() => setActiveTab('cierres')}
-              className={`flex-1 sm:flex-none px-4 py-2 text-[10px] uppercase font-bold rounded-lg transition cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
-                activeTab === 'cierres' 
-                  ? 'bg-white dark:bg-[#0f1424] text-indigo-650 dark:text-indigo-400 shadow-sm border border-slate-200/50' 
-                  : 'text-slate-400 hover:text-slate-650'
-              }`}
-            >
-              <History size={12} />
-              Liquidaciones Históricas
-            </button>
+            {!isKioskLocked && (
+              <button
+                onClick={() => setActiveTab('cierres')}
+                className={`flex-1 sm:flex-none px-4 py-2 text-[10px] uppercase font-bold rounded-lg transition cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  activeTab === 'cierres' 
+                    ? 'bg-white dark:bg-[#0f1424] text-indigo-650 dark:text-indigo-400 shadow-sm border border-slate-200/50' 
+                    : 'text-slate-400 hover:text-slate-650'
+                }`}
+              >
+                <History size={12} />
+                Liquidaciones Históricas
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -617,8 +644,11 @@ export default function CajasView() {
 
               {/* Listado de movimientos individuales */}
               <div className="lg:col-span-3 bg-white dark:bg-[#0c111e] rounded-2xl border border-slate-200/80 dark:border-slate-850/40 shadow-sm overflow-hidden flex flex-col">
-                <div className="p-4 border-b border-slate-100 dark:border-slate-850/60 flex justify-between items-center bg-slate-50/50 dark:bg-black/10">
-                  <span className="text-xs font-black uppercase tracking-widest text-slate-800 dark:text-white">Detalle de mis transacciones activas</span>
+                <div className="p-4 border-b border-slate-100 dark:border-slate-850/60 flex flex-wrap justify-between items-center gap-2 bg-slate-50/50 dark:bg-black/10">
+                  <div className="flex flex-col">
+                    <span className="text-xs font-black uppercase tracking-widest text-slate-800 dark:text-white">Detalle de mis transacciones activas</span>
+                    <span className="text-[10px] text-slate-400 font-semibold mt-0.5">Toca cualquier ticket para ver el detalle completo de artículos vendidos.</span>
+                  </div>
                   <span className="text-[10px] font-mono text-slate-400 font-bold">Total recalculado: {computedPendingBalance.toFixed(2)} Bs.</span>
                 </div>
 
@@ -636,18 +666,22 @@ export default function CajasView() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-850/40 text-[11px] font-bold">
-                      {movements.length === 0 ? (
-                        <tr>
-                          <td colSpan={7} className="p-8">
-                            <EmptyState
-                              icon={Landmark}
-                              title="Sin ventas pendientes de liquidar"
-                              description="No posees movimientos o transacciones pendientes de liquidación en tu caja acumulativa activa."
-                            />
-                          </td>
-                        </tr>
-                      ) : (
-                        movements.map(m => {
+                      {(() => {
+                        const activePendingMovements = movements.filter(m => m.status === 'pendiente');
+                        if (activePendingMovements.length === 0) {
+                          return (
+                            <tr>
+                              <td colSpan={7} className="p-8">
+                                <EmptyState
+                                  icon={Landmark}
+                                  title="Sin ventas pendientes de liquidar"
+                                  description="No posees movimientos o transacciones pendientes de liquidación en tu caja acumulativa activa."
+                                />
+                              </td>
+                            </tr>
+                          );
+                        }
+                        return activePendingMovements.map(m => {
                           let typeBadge = 'bg-slate-50 text-slate-500 border-slate-150';
                           let icon = <DollarSign size={10} />;
                           let amtColor = 'text-slate-800 dark:text-slate-250';
@@ -669,7 +703,14 @@ export default function CajasView() {
                           }
 
                           return (
-                            <tr key={m.id} className="hover:bg-slate-50/30 dark:hover:bg-[#0d1221]/20">
+                            <tr
+                              key={m.id}
+                              onClick={() => {
+                                if (m.sale_id) handleOpenTicketTrace(m.sale_id);
+                              }}
+                              className={`hover:bg-slate-50/60 dark:hover:bg-[#0d1221]/40 transition-colors ${m.sale_id ? 'cursor-pointer' : ''}`}
+                              title={m.sale_id ? `Ver detalle completo del Ticket #${m.sale_id}` : undefined}
+                            >
                               <td className="p-3 pl-6 font-mono text-slate-400">#MOV-{m.id}</td>
                               <td className="p-3">
                                 <span className={`inline-flex items-center gap-1.5 py-0.5 px-2 border rounded-full text-[9px] uppercase font-black ${typeBadge}`}>
@@ -677,7 +718,24 @@ export default function CajasView() {
                                   {m.type === 'venta' ? 'VENTA REGISTRADA' : m.type === 'devolucion' ? 'DEVOLUCIÓN' : m.type.replace('_', ' ')}
                                 </span>
                               </td>
-                              <td className="p-3 text-center font-mono text-slate-500">{m.sale_id ? `Ticket #${m.sale_id}` : 'Manual'}</td>
+                              <td className="p-3 text-center font-mono">
+                                {m.sale_id ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenTicketTrace(m.sale_id!);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 transition cursor-pointer font-extrabold text-[10.5px]"
+                                    title={`Ver todos los artículos del Ticket #${m.sale_id}`}
+                                  >
+                                    <FileText size={11} />
+                                    <span>Ticket #{m.sale_id}</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-slate-400">Manual</span>
+                                )}
+                              </td>
                               <td className="p-3 text-center">
                                 <span className="bg-slate-50 dark:bg-black/30 border border-slate-200/50 dark:border-slate-850 py-0.5 px-2 text-[9px] rounded-lg">
                                   {m.payment_method}
@@ -685,13 +743,13 @@ export default function CajasView() {
                               </td>
                               <td className="p-3 text-slate-400 font-semibold">{m.notes || '-'}</td>
                               <td className={`p-3 text-right font-black font-mono text-xs ${amtColor}`}>
-                                {m.amount > 0 ? `+${m.amount.toFixed(2)}` : m.amount.toFixed(2)} Bs.
+                                {m.amount > 0 ? `+${Number(m.amount).toFixed(2)}` : Number(m.amount).toFixed(2)} {m.currency === 'USD' ? '$' : 'Bs.'}
                               </td>
                               <td className="p-3 pr-6 text-center font-mono text-slate-450 text-[9.5px]">{new Date(m.created_at).toLocaleString()}</td>
                             </tr>
                           );
-                        })
-                      )}
+                        });
+                      })()}
                     </tbody>
                   </table>
                 </div>
@@ -789,7 +847,7 @@ export default function CajasView() {
         </div>
       )}
 
-      {activeTab === 'cierres' && (
+      {activeTab === 'cierres' && !isKioskLocked && (
         <div className="bg-white dark:bg-[#0c111e] rounded-2xl border border-slate-200/80 dark:border-slate-850/40 overflow-hidden flex flex-col shadow-xs">
           
           {/* Barra de Filtros */}
@@ -1383,14 +1441,20 @@ export default function CajasView() {
       )}
 
       {showTraceTicketModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[70] flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-850 w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]">
+        <div
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[70] flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+          onClick={() => setShowTraceTicketModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-850 w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
             {/* Header */}
-            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-850 flex items-center justify-between bg-slate-50 dark:bg-[#070c14]/30">
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-100 dark:border-slate-850 flex items-center justify-between bg-slate-50 dark:bg-[#070c14]/30">
               <div className="flex items-center gap-2">
                 <ShoppingBag className="text-indigo-600 dark:text-indigo-400" size={18} />
                 <span className="font-black text-xs uppercase tracking-wider text-slate-800 dark:text-slate-100">
-                  Trazabilidad: Detalle de Ticket #{traceTicketId}
+                  Detalle de Ticket #{traceTicketId}
                 </span>
               </div>
               <button 
@@ -1402,7 +1466,7 @@ export default function CajasView() {
             </div>
 
             {/* Body */}
-            <div className="p-6 overflow-y-auto flex-1 flex flex-col gap-5">
+            <div className="p-5 sm:p-6 overflow-y-auto flex-1 flex flex-col gap-5">
               {loadingTraceTicket ? (
                 <div className="flex flex-col items-center justify-center py-12 gap-3">
                   <RefreshCw size={24} className="text-indigo-500 animate-spin" />
@@ -1439,77 +1503,91 @@ export default function CajasView() {
                   {/* Products Table */}
                   <div className="flex flex-col gap-2.5">
                     <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                      <span>Detalle de Artículos Vendidos en la misma Transacción</span>
-                      <span className="bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded font-mono text-[9px]">{traceTicketItems.length} items</span>
+                      <span>Artículos incluidos en el ticket</span>
+                      <span className="bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400 px-1.5 py-0.5 rounded font-mono text-[9px]">
+                        {traceTicketItems.length} {traceTicketItems.length === 1 ? 'ítem' : 'ítems'} ({traceTicketItems.reduce((sum, it) => sum + Number(it.quantity || 0), 0)} pz)
+                      </span>
                     </span>
 
                     <div className="border border-slate-200/80 dark:border-slate-850/80 rounded-2xl overflow-hidden bg-white dark:bg-[#0c111e]">
-                      <table className="w-full text-left text-xs border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 dark:bg-[#070c14]/30 border-b border-slate-150 dark:border-slate-850/80 text-[8.5px] font-black uppercase text-slate-400 tracking-wider font-mono">
-                            <th className="p-3">Artículo</th>
-                            <th className="p-3 text-center">Cant</th>
-                            <th className="p-3 text-right">Precio Pz</th>
-                            <th className="p-3 text-right">Total</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {traceTicketItems.map((item) => {
-                            return (
-                              <tr key={item.id} className="border-b border-slate-100 dark:border-slate-850/40 last:border-0 text-slate-600 dark:text-slate-300">
-                                <td className="p-3">
-                                  <div className="flex flex-col">
-                                    <span className="font-semibold text-xs text-slate-800 dark:text-slate-200">{item.product_name || 'Producto'}</span>
-                                    <span className="text-[8.5px] font-mono text-slate-400 mt-0.5">SKU: {item.product_sku_snapshot || item.sku || 'N/A'}</span>
-                                  </div>
-                                </td>
-                                <td className="p-3 text-center font-mono">{item.quantity} pz</td>
-                                <td className="p-3 text-right font-mono">
-                                  {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{item.price?.toFixed(2)}
-                                </td>
-                                <td className="p-3 text-right font-mono text-slate-800 dark:text-slate-200">
-                                  {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{(item.quantity * item.price)?.toFixed(2)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-slate-50 dark:bg-[#070c14]/30 border-b border-slate-150 dark:border-slate-850/80 text-[8.5px] font-black uppercase text-slate-400 tracking-wider font-mono">
+                              <th className="p-3">Artículo</th>
+                              <th className="p-3 text-center">Cant</th>
+                              <th className="p-3 text-right">Precio Pz</th>
+                              <th className="p-3 text-right">Subtotal</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {traceTicketItems.map((item, idx) => {
+                              const unitPrice = Number(item.price || 0);
+                              const qty = Number(item.quantity || 0);
+                              const currSym = traceTicketDetails.currency === 'USD' ? '$' : 'Bs.';
+                              return (
+                                <tr key={item.id ?? idx} className="border-b border-slate-100 dark:border-slate-850/40 last:border-0 text-slate-600 dark:text-slate-300">
+                                  <td className="p-3">
+                                    <div className="flex flex-col">
+                                      <span className="font-semibold text-xs text-slate-800 dark:text-slate-200">{item.product_name || 'Producto'}</span>
+                                      <span className="text-[8.5px] font-mono text-slate-400 mt-0.5">SKU: {item.product_sku_snapshot || item.sku || 'N/A'}</span>
+                                    </div>
+                                  </td>
+                                  <td className="p-3 text-center font-mono whitespace-nowrap">{qty} pz</td>
+                                  <td className="p-3 text-right font-mono whitespace-nowrap">
+                                    {currSym}{unitPrice.toFixed(2)}
+                                  </td>
+                                  <td className="p-3 text-right font-mono font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                    {currSym}{(qty * unitPrice).toFixed(2)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   </div>
 
+                  {traceTicketDetails.notes && String(traceTicketDetails.notes).trim() !== '' && (
+                    <div className="px-4 py-3 rounded-2xl bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200/40 dark:border-indigo-900/40 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      <span className="text-[9px] font-black uppercase tracking-wider text-indigo-500 block mb-0.5">Observaciones del Ticket</span>
+                      {traceTicketDetails.notes}
+                    </div>
+                  )}
+
                   {/* Financial Summary */}
-                  <div className="flex flex-col gap-2.5 bg-slate-50 dark:bg-[#070c14]/20 border border-slate-150 dark:border-slate-850/60 p-5 rounded-2xl text-xs font-bold mt-2">
+                  <div className="flex flex-col gap-2.5 bg-slate-50 dark:bg-[#070c14]/20 border border-slate-150 dark:border-slate-850/60 p-5 rounded-2xl text-xs font-bold mt-1">
                     <div className="flex items-center justify-between text-slate-500">
                       <span>Subtotal Bruto:</span>
                       <span className="font-mono text-slate-700 dark:text-slate-300">
-                        {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{(traceTicketDetails.total + traceTicketDetails.discount).toFixed(2)}
+                        {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{(Number(traceTicketDetails.total || 0) + Number(traceTicketDetails.discount || 0)).toFixed(2)}
                       </span>
                     </div>
-                    {traceTicketDetails.discount > 0 && (
+                    {Number(traceTicketDetails.discount || 0) > 0 && (
                       <div className="flex items-center justify-between text-emerald-500">
                         <span>Descuento Aplicado:</span>
                         <span className="font-mono">
-                          -{traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{traceTicketDetails.discount.toFixed(2)}
+                          -{traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{Number(traceTicketDetails.discount || 0).toFixed(2)}
                         </span>
                       </div>
                     )}
                     <div className="flex items-center justify-between text-base font-black border-t border-slate-200 dark:border-slate-800 pt-2.5 text-slate-800 dark:text-white">
-                      <span>Total Transado:</span>
+                      <span>Total Cobrado:</span>
                       <span className="font-mono text-indigo-600 dark:text-indigo-400">
-                        {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{traceTicketDetails.total.toFixed(2)} {traceTicketDetails.currency}
+                        {traceTicketDetails.currency === 'USD' ? '$' : 'Bs.'}{Number(traceTicketDetails.total || 0).toFixed(2)} {traceTicketDetails.currency || 'BOB'}
                       </span>
                     </div>
                     {!kioskMode && !isKioskLocked && user?.permissions?.view_exchange_rate !== false && traceTicketDetails.currency === 'BOB' && (traceTicketDetails.exchange_rate || exchangeRate) && (
                       <div className="text-[10px] text-slate-400 flex items-center justify-between font-medium border-t border-slate-150 dark:border-slate-850 pt-2">
                         <span>Conversión Histórica (Tipo de Cambio: {traceTicketDetails.exchange_rate || exchangeRate}):</span>
-                        <span className="font-mono font-bold">${(traceTicketDetails.total / (traceTicketDetails.exchange_rate || exchangeRate)).toFixed(2)} USD</span>
+                        <span className="font-mono font-bold">${(Number(traceTicketDetails.total || 0) / (traceTicketDetails.exchange_rate || exchangeRate)).toFixed(2)} USD</span>
                       </div>
                     )}
                     {!kioskMode && !isKioskLocked && user?.permissions?.view_exchange_rate !== false && traceTicketDetails.currency === 'USD' && traceTicketDetails.exchange_rate && (
                       <div className="text-[10px] text-slate-400 flex items-center justify-between font-medium border-t border-slate-150 dark:border-slate-850 pt-2">
                         <span>Conversión Histórica (Tipo de Cambio: {traceTicketDetails.exchange_rate}):</span>
-                        <span className="font-mono font-bold">Bs. {(traceTicketDetails.total * traceTicketDetails.exchange_rate).toFixed(2)}</span>
+                        <span className="font-mono font-bold">Bs. {(Number(traceTicketDetails.total || 0) * traceTicketDetails.exchange_rate).toFixed(2)}</span>
                       </div>
                     )}
                   </div>
