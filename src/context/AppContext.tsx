@@ -1787,9 +1787,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             // 100% Online Architecture: Purge any legacy device offline queues so stale phones never overwrite the main DB
             await purgeStaleOfflineQueuesAndCaches();
 
+            let serverKiosk = kioskMode;
+            try {
+                const kioskRes = await fetchWithRetry('/api/settings/kiosk');
+                if (kioskRes.ok) {
+                    const kd = await kioskRes.json();
+                    serverKiosk = Boolean(kd.kiosk_mode);
+                    setKioskMode(serverKiosk);
+                    localStorage.setItem('kioskMode', String(serverKiosk));
+                }
+            } catch {}
+
+            const effectiveKioskLocked = !isSupervisorUnlocked && (
+                serverKiosk || (
+                    Boolean(user) &&
+                    user?.role === 'vendedor' &&
+                    !user?.permissions?.view_inventory &&
+                    !user?.permissions?.access_admin_panel &&
+                    user?.role !== 'admin' &&
+                    user?.role !== 'propietario'
+                )
+            );
+
             const roleLower = String(user.role || '').toLowerCase();
             const usernameLower = String(user.username || '').toLowerCase().trim();
-            const isAdminSyncer = !isKioskLocked && (
+            const isAdminSyncer = !effectiveKioskLocked && (
                 ['admin', 'administrador', 'propietario'].includes(roleLower) ||
                 Number(user.id) === 1 ||
                 usernameLower === 'admin' ||
@@ -1809,9 +1831,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
             console.log("[PWA Sync] Syncing with Google Cloud Firestore in real-time...");
             const token = localStorage.getItem('auth_token');
+            const supToken = typeof window !== 'undefined' ? (window as any).__gtrSupervisorToken : null;
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (token) {
                 headers['Authorization'] = `Bearer ${token}`;
+            }
+            if (supToken) {
+                headers['x-supervisor-token'] = String(supToken);
             }
             const res = await fetch('/api/sync/trigger', { 
                 method: 'POST', 
@@ -1832,8 +1858,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             } else {
                 const errData = await res.json().catch(() => ({}));
                 const errMsg = errData.error || `HTTP ${res.status}`;
-                console.warn("[PWA Sync] Sync completed with server-side error:", errMsg);
-                setSyncError(errMsg);
+                if (res.status === 403) {
+                    console.warn("[PWA Sync] Sync skipped by server policy:", errMsg);
+                    if (typeof errMsg === 'string' && errMsg.toLowerCase().includes('kiosco')) {
+                        setKioskMode(true);
+                        try { localStorage.setItem('kioskMode', 'true'); } catch {}
+                    }
+                    await Promise.allSettled([
+                        fetchProducts(undefined, forceFull),
+                        fetchClients(),
+                        fetchExchangeRate(),
+                        fetchDepartments()
+                    ]);
+                    setSyncError(null);
+                } else {
+                    console.warn("[PWA Sync] Sync completed with server-side error:", errMsg);
+                    setSyncError(errMsg);
+                }
             }
         } catch (error: any) {
             console.warn("[PWA Sync] Error triggering backend online synchronization:", error);

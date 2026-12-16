@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAppContext } from '../context/AppContext';
+import { hasPermission } from '../utils/permissions';
 import { filterAndRankProducts } from '../lib/searchUtils';
 import { TableSkeleton, CardGridSkeleton, EmptyState, StatusBadge } from '../components/UIStateFeedback';
 import { 
@@ -44,7 +45,11 @@ interface PaymentHistory {
 }
 
 export default function CuentasPorCobrarView() {
-    const { user, exchangeRate, clients, receiptTemplate, fetchProducts, isKioskLocked, requestSupervisorAuth } = useAppContext();
+    const { user, exchangeRate, clients, fetchClients, receiptTemplate, fetchProducts, isKioskLocked, requestSupervisorAuth } = useAppContext();
+    const canManageCredits = !isKioskLocked && hasPermission(user, 'manage_credits');
+    const canEditPending = hasPermission(user, 'edit_pending_sales');
+    const canCompletePending = hasPermission(user, 'complete_pending_sales');
+    const canDeletePending = hasPermission(user, 'delete_pending_sales');
     
     // Module Tabs
     const [activeTab, setActiveTab] = useState<'pendientes' | 'creditos'>('pendientes');
@@ -208,7 +213,14 @@ export default function CuentasPorCobrarView() {
     };
 
     useEffect(() => {
-        loadAccountsReceivable();
+        if (canManageCredits) {
+            loadAccountsReceivable();
+        } else if (activeTab === 'creditos') {
+            setActiveTab('pendientes');
+        }
+    }, [canManageCredits]);
+
+    useEffect(() => {
         loadPendingSales();
         loadProducts();
     }, []);
@@ -359,6 +371,7 @@ export default function CuentasPorCobrarView() {
                 body: JSON.stringify({
                     amount,
                     payment_method: paymentPendingMethod,
+                    split_payment: paymentPendingMethod === 'Mixto' ? { cash_amount: pCashMix, qr_amount: pQrMix } : undefined,
                     user_id: user?.id || 1,
                     notes: paymentPendingNotes.trim() || defaultPendingNote,
                     clientOperationId: opId
@@ -1546,11 +1559,36 @@ export default function CuentasPorCobrarView() {
 
         setIsFinalizing(true);
         try {
+            let effectiveClientId: number | null = selectedClientId ? Number(selectedClientId) : null;
+            if (finalizePaymentMethod === 'Crédito' && !effectiveClientId) {
+                const cleanName = String(finalizingSale.client_name || '').trim();
+                const matchedCli = cleanName && clients
+                    ? clients.find((c: any) => String(c.name || '').trim().toLowerCase() === cleanName.toLowerCase())
+                    : null;
+                if (matchedCli?.id) {
+                    effectiveClientId = Number(matchedCli.id);
+                } else if (cleanName) {
+                    const cliRes = await fetch('/api/clients', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ name: cleanName, phone: finalizingSale.client_phone || '' })
+                    });
+                    if (cliRes.ok) {
+                        const cliData = await cliRes.json();
+                        if (cliData?.id) effectiveClientId = Number(cliData.id);
+                    }
+                }
+                if (!effectiveClientId) {
+                    showToast('Debes seleccionar o registrar un cliente válido para finalizar una venta al crédito.', 'error');
+                    return;
+                }
+            }
+
             const payload = {
                 payment_method: finalizePaymentMethod,
                 split_payment: finalizePaymentMethod === 'Mixto' ? { cash_amount: finCash, qr_amount: finQr } : undefined,
                 user_id: user?.id || 1,
-                client_id: selectedClientId ? Number(selectedClientId) : null,
+                client_id: effectiveClientId,
                 initial_abono: finalizePaymentMethod === 'Crédito' ? Number(finalizeInitialAbono || 0) : 0,
                 due_date: finalizePaymentMethod === 'Crédito' ? finalizeDueDate || null : null,
                 redeemed_points: 0,
@@ -1574,10 +1612,16 @@ export default function CuentasPorCobrarView() {
                 setFinalizeMixtoQrBs('');
                 setFinalizePendingOpId('');
                 loadPendingSales();
-                loadAccountsReceivable();
+                if (canManageCredits) {
+                    loadAccountsReceivable();
+                }
                 fetchProducts?.(undefined, true);
+                fetchClients?.();
             } else {
                 const err = await res.json();
+                if (res.status === 403 && err?.requiresSupervisor) {
+                    requestSupervisorAuth("Autorizar cobro al Crédito en venta pendiente", () => {});
+                }
                 showToast(err.error || 'Error al finalizar la venta', 'error');
             }
         } catch (e) {
@@ -1645,7 +1689,7 @@ export default function CuentasPorCobrarView() {
                 </div>
 
                 {/* Submodule Tab selector */}
-                <div className="flex bg-slate-100 dark:bg-[#0c111e] p-1.5 rounded-2xl border border-slate-200/50 dark:border-slate-850 w-full lg:w-auto shrink-0">
+                <div className="flex bg-slate-100 dark:bg-[#0c111e] p-1.5 rounded-2xl border border-slate-200/50 dark:border-slate-800 w-full lg:w-auto shrink-0">
                     <button
                         onClick={() => setActiveTab('pendientes')}
                         className={`flex-1 lg:flex-none px-4 py-2 rounded-xl text-[10.5px] font-extrabold uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer ${
@@ -1657,17 +1701,33 @@ export default function CuentasPorCobrarView() {
                         <Truck size={13} />
                         Cotizaciones / Reservas / Envíos ({pendingSales.length})
                     </button>
-                    <button
-                        onClick={() => setActiveTab('creditos')}
-                        className={`flex-1 lg:flex-none px-4 py-2 rounded-xl text-[10.5px] font-extrabold uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer ${
-                            activeTab === 'creditos'
-                                ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/15'
-                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
-                        }`}
-                    >
-                        <ArrowLeftRight size={13} />
-                        Cuentas por Cobrar ({debts.filter(d => d.status === 'pendiente').length})
-                    </button>
+                    {canManageCredits ? (
+                        <button
+                            onClick={() => setActiveTab('creditos')}
+                            className={`flex-1 lg:flex-none px-4 py-2 rounded-xl text-[10.5px] font-extrabold uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer ${
+                                activeTab === 'creditos'
+                                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/15'
+                                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
+                            }`}
+                        >
+                            <ArrowLeftRight size={13} />
+                            Cuentas por Cobrar ({debts.filter(d => d.status === 'pendiente').length})
+                        </button>
+                    ) : isKioskLocked ? (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                requestSupervisorAuth("Acceder a Cuentas por Cobrar (Créditos)", () => {
+                                    setActiveTab('creditos');
+                                });
+                            }}
+                            className="flex-1 lg:flex-none px-4 py-2 rounded-xl text-[10.5px] font-extrabold uppercase tracking-wider transition flex items-center justify-center gap-1.5 cursor-pointer text-amber-600 dark:text-amber-400 hover:bg-amber-500/10"
+                            title="Requiere autorización de supervisor en Modo Kiosco"
+                        >
+                            <ArrowLeftRight size={13} />
+                            Cuentas por Cobrar 🔒
+                        </button>
+                    ) : null}
                 </div>
             </div>
 
@@ -1817,32 +1877,46 @@ export default function CuentasPorCobrarView() {
                                                                     minute: '2-digit'
                                                                 })}
                                                             </span>
-                                                            <button
-                                                                onClick={() => handleDeletePendingSale(sale.id)}
-                                                                className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 rounded-lg transition cursor-pointer"
-                                                                title="Eliminar este registro y liberar reserva"
-                                                            >
-                                                                <Trash2 size={13} />
-                                                            </button>
+                                                            {canDeletePending && (
+                                                                <button
+                                                                    onClick={() => handleDeletePendingSale(sale.id)}
+                                                                    className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 rounded-lg transition cursor-pointer"
+                                                                    title="Eliminar este registro y liberar reserva"
+                                                                >
+                                                                    <Trash2 size={13} />
+                                                                </button>
+                                                            )}
                                                         </div>
                                                     </div>
 
                                                     {/* Stock Reservation & Validity Banner */}
                                                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                                        <button
-                                                            type="button"
-                                                            disabled={togglingReserveId === sale.id}
-                                                            onClick={() => handleToggleReserveStock(sale)}
-                                                            className={`px-2.5 py-1 rounded-xl text-[9px] font-extrabold uppercase tracking-wider border transition cursor-pointer flex items-center gap-1 ${
-                                                                isReserved
-                                                                    ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25 hover:bg-amber-500/20'
-                                                                    : 'bg-slate-100 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:bg-slate-200'
-                                                            }`}
-                                                            title="Haz clic para activar o desactivar la reserva física de stock de este pedido"
-                                                        >
-                                                            <span>{isReserved ? '🔒 Stock Reservado' : '📄 Sin Reserva Stock'}</span>
-                                                            <span className="underline text-[8px] opacity-80 ml-0.5">(Cambiar)</span>
-                                                        </button>
+                                                        {canEditPending ? (
+                                                            <button
+                                                                type="button"
+                                                                disabled={togglingReserveId === sale.id}
+                                                                onClick={() => handleToggleReserveStock(sale)}
+                                                                className={`px-2.5 py-1 rounded-xl text-[9px] font-extrabold uppercase tracking-wider border transition cursor-pointer flex items-center gap-1 ${
+                                                                    isReserved
+                                                                        ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25 hover:bg-amber-500/20'
+                                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:bg-slate-200'
+                                                                }`}
+                                                                title="Haz clic para activar o desactivar la reserva física de stock de este pedido"
+                                                            >
+                                                                <span>{isReserved ? '🔒 Stock Reservado' : '📄 Sin Reserva Stock'}</span>
+                                                                <span className="underline text-[8px] opacity-80 ml-0.5">(Cambiar)</span>
+                                                            </button>
+                                                        ) : (
+                                                            <span
+                                                                className={`px-2.5 py-1 rounded-xl text-[9px] font-extrabold uppercase tracking-wider border flex items-center gap-1 ${
+                                                                    isReserved
+                                                                        ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/25'
+                                                                        : 'bg-slate-100 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-800'
+                                                                }`}
+                                                            >
+                                                                {isReserved ? '🔒 Stock Reservado' : '📄 Sin Reserva Stock'}
+                                                            </span>
+                                                        )}
 
                                                         {sale.valid_until && (
                                                             <span className={`px-2 py-0.5 rounded-lg text-[9px] font-mono font-bold border uppercase ${
@@ -1976,18 +2050,23 @@ export default function CuentasPorCobrarView() {
                                                         </button>
 
                                                         {/* Abono / Partial Payment */}
-                                                        <button
-                                                            onClick={() => {
-                                                                setPayingPendingSale(sale);
-                                                                setPaymentPendingAmount('');
-                                                                setPaymentPendingNotes('');
-                                                            }}
-                                                            className="p-2 bg-indigo-50 dark:bg-indigo-950/20 hover:bg-indigo-100/55 dark:hover:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 border border-indigo-100/40 dark:border-indigo-900/30 rounded-xl transition cursor-pointer flex flex-col items-center gap-1 justify-center animate-none"
-                                                            title="Registrar Abono parcial"
-                                                        >
-                                                            <CircleDollarSign size={13} className="text-indigo-500" />
-                                                            <span className="text-[8px] font-extrabold uppercase text-indigo-600 dark:text-indigo-400">Abonar</span>
-                                                        </button>
+                                                        {canEditPending && canCompletePending && (
+                                                            <button
+                                                                onClick={() => {
+                                                                    setPayingPendingSale(sale);
+                                                                    setPaymentPendingAmount('');
+                                                                    setPaymentPendingMethod('Efectivo');
+                                                                    setPendingMixtoCashBs('');
+                                                                    setPendingMixtoQrBs('');
+                                                                    setPaymentPendingNotes('');
+                                                                }}
+                                                                className="p-2 bg-indigo-50 dark:bg-indigo-950/20 hover:bg-indigo-100/55 dark:hover:bg-indigo-900/20 text-indigo-600 dark:text-indigo-400 border border-indigo-100/40 dark:border-indigo-900/30 rounded-xl transition cursor-pointer flex flex-col items-center gap-1 justify-center animate-none"
+                                                                title="Registrar Abono parcial"
+                                                            >
+                                                                <CircleDollarSign size={13} className="text-indigo-500" />
+                                                                <span className="text-[8px] font-extrabold uppercase text-indigo-600 dark:text-indigo-400">Abonar</span>
+                                                            </button>
+                                                        )}
                                                     </div>
 
                                                     <div className="grid grid-cols-3 gap-1.5">
@@ -2002,31 +2081,47 @@ export default function CuentasPorCobrarView() {
                                                         </button>
 
                                                         {/* Editar */}
-                                                        <button
-                                                            onClick={() => handleStartEdit(sale)}
-                                                            className="p-2.5 bg-amber-50/40 dark:bg-amber-950/10 hover:bg-amber-100/40 dark:hover:bg-amber-900/20 text-amber-600 hover:text-amber-500 border border-amber-200/30 dark:border-amber-800/30 rounded-xl transition cursor-pointer flex items-center gap-1.5 justify-center"
-                                                            title="Editar cotización o pedido"
-                                                        >
-                                                            <Edit size={12} />
-                                                            <span className="text-[9px] font-black uppercase font-bold">Editar</span>
-                                                        </button>
+                                                        {canEditPending && (
+                                                            <button
+                                                                onClick={() => handleStartEdit(sale)}
+                                                                className="p-2.5 bg-amber-50/40 dark:bg-amber-950/10 hover:bg-amber-100/40 dark:hover:bg-amber-900/20 text-amber-600 hover:text-amber-500 border border-amber-200/30 dark:border-amber-800/30 rounded-xl transition cursor-pointer flex items-center gap-1.5 justify-center"
+                                                                title="Editar cotización o pedido"
+                                                            >
+                                                                <Edit size={12} />
+                                                                <span className="text-[9px] font-black uppercase font-bold">Editar</span>
+                                                            </button>
+                                                        )}
 
                                                         {/* Cobrar y entregar / Finalizar */}
-                                                        <button
-                                                            onClick={() => setFinalizingSale(sale)}
-                                                            className="p-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl transition cursor-pointer flex items-center gap-1.5 justify-center font-sans shadow-sm shadow-emerald-500/10"
-                                                            title="Convertir en Venta Oficial / Cobrar"
-                                                        >
-                                                            <CheckCircle2 size={12} />
-                                                            <span className="text-[9px] font-black uppercase">Cobrar</span>
-                                                        </button>
+                                                        {canCompletePending && (
+                                                            <button
+                                                                onClick={() => {
+                                                                    const cleanName = String(sale.client_name || '').trim().toLowerCase();
+                                                                    const matchedCli = cleanName && clients
+                                                                        ? clients.find((c: any) => String(c.name || '').trim().toLowerCase() === cleanName)
+                                                                        : null;
+                                                                    setSelectedClientId(matchedCli?.id ? String(matchedCli.id) : '');
+                                                                    setFinalizePaymentMethod('Efectivo');
+                                                                    setFinalizeMixtoCashBs('');
+                                                                    setFinalizeMixtoQrBs('');
+                                                                    setFinalizeInitialAbono('');
+                                                                    setFinalizeDueDate('');
+                                                                    setFinalizingSale(sale);
+                                                                }}
+                                                                className="p-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl transition cursor-pointer flex items-center gap-1.5 justify-center font-sans shadow-sm shadow-emerald-500/10"
+                                                                title="Convertir en Venta Oficial / Cobrar"
+                                                            >
+                                                                <CheckCircle2 size={12} />
+                                                                <span className="text-[9px] font-black uppercase">Cobrar</span>
+                                                            </button>
+                                                        )}
                                                     </div>
 
                                                     <div className="mt-1">
                                                         {/* Unificado: Orden Almacén (PDF + WhatsApp) */}
                                                         <button
                                                             onClick={() => generateWarehouseOrderPDF(sale)}
-                                                            className="w-full p-2.5 bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-250 dark:border-slate-700 rounded-xl transition cursor-pointer flex items-center gap-2 justify-center font-extrabold"
+                                                            className="w-full p-2.5 bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl transition cursor-pointer flex items-center gap-2 justify-center font-extrabold"
                                                             title="Descarga la orden de carga en PDF (sin precios) y abre WhatsApp para coordinar despacho con almacenes"
                                                         >
                                                             <Package size={13} className="text-blue-500 dark:text-blue-400" />
@@ -2191,7 +2286,7 @@ export default function CuentasPorCobrarView() {
                                                         {debt.due_date ? (
                                                             <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9.5px] font-mono font-bold border uppercase tracking-wider ${
                                                                 isVencido 
-                                                                    ? 'bg-rose-550/10 text-rose-600 border-rose-500/10' 
+                                                                    ? 'bg-rose-500/10 text-rose-600 border-rose-500/10' 
                                                                     : 'bg-indigo-500/10 text-indigo-600 border-indigo-500/10'
                                                             }`}>
                                                                 <Calendar size={9} />
@@ -2533,7 +2628,7 @@ export default function CuentasPorCobrarView() {
                                     <button
                                         type="button"
                                         onClick={() => setEditingSale(null)}
-                                        className="flex-1 sm:flex-initial px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 font-bold uppercase text-[10px] tracking-wider rounded-xl cursor-pointer transition"
+                                        className="flex-1 sm:flex-initial px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 font-bold uppercase text-[10px] tracking-wider rounded-xl cursor-pointer transition"
                                     >
                                         Cancelar
                                     </button>
@@ -2541,7 +2636,7 @@ export default function CuentasPorCobrarView() {
                                         type="button"
                                         onClick={handleSaveEditPending}
                                         disabled={savingEdit}
-                                        className="flex-1 sm:flex-initial px-5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-450 hover:to-orange-450 text-white font-black uppercase text-[10px] tracking-wider rounded-xl cursor-pointer shadow-md shadow-amber-500/10 transition"
+                                        className="flex-1 sm:flex-initial px-5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-white font-black uppercase text-[10px] tracking-wider rounded-xl cursor-pointer shadow-md shadow-amber-500/10 transition"
                                     >
                                         {savingEdit ? "Guardando..." : "Guardar Cambios"}
                                     </button>
@@ -2568,22 +2663,22 @@ export default function CuentasPorCobrarView() {
                             animate={{ scale: 1, opacity: 1, y: 0 }}
                             exit={{ scale: 0.95, opacity: 0, y: 15 }}
                             transition={{ type: 'spring', stiffness: 350, damping: 25 }}
-                            className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-205 dark:border-slate-850 p-4 sm:p-6 max-w-md w-full relative z-10 flex flex-col gap-4 shadow-2xl max-h-[92dvh] modal-landscape-compact overflow-y-auto touch-momentum text-slate-800 dark:text-white"
+                            className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-800 p-4 sm:p-6 max-w-md w-full relative z-10 flex flex-col gap-4 shadow-2xl max-h-[92dvh] modal-landscape-compact overflow-y-auto touch-momentum text-slate-800 dark:text-white"
                         >
-                            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-850/60 shrink-0">
+                            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800/60 shrink-0">
                                 <div className="flex items-center gap-2 text-emerald-500">
                                     <CircleDollarSign size={18} className="animate-pulse" />
                                     <h3 className="text-sm font-extrabold uppercase tracking-wider">Cobrar y Entregar Pedido</h3>
                                 </div>
                                 <button 
                                     onClick={() => setFinalizingSale(null)}
-                                    className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-850 text-slate-400 dark:text-slate-500 cursor-pointer transition"
+                                    className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 dark:text-slate-500 cursor-pointer transition"
                                 >
                                     <X size={15} />
                                 </button>
                             </div>
 
-                            <div className="bg-slate-50 dark:bg-black/20 border border-slate-200/50 dark:border-slate-850/60 p-3 rounded-2xl flex flex-col gap-1.5 text-xs">
+                            <div className="bg-slate-50 dark:bg-black/20 border border-slate-200/50 dark:border-slate-800/60 p-3 rounded-2xl flex flex-col gap-1.5 text-xs">
                                 <div className="flex justify-between font-bold">
                                     <span className="text-slate-400 uppercase tracking-wider">Cliente:</span>
                                     <span>{finalizingSale.client_name}</span>
@@ -2592,7 +2687,7 @@ export default function CuentasPorCobrarView() {
                                     <span className="text-slate-400 uppercase tracking-wider">Destino:</span>
                                     <span className="text-slate-500 dark:text-slate-400 max-w-[220px] truncate">{finalizingSale.destination}</span>
                                 </div>
-                                <div className="flex justify-between font-black text-indigo-600 dark:text-indigo-400 text-sm border-t border-slate-150 dark:border-slate-800/60 pt-2 mt-1">
+                                <div className="flex justify-between font-black text-indigo-600 dark:text-indigo-400 text-sm border-t border-slate-200 dark:border-slate-800/60 pt-2 mt-1">
                                     <span>Total a Pagar:</span>
                                     <span className="font-mono">Bs. {finalizingSale.total.toFixed(2)}</span>
                                 </div>
@@ -2606,11 +2701,18 @@ export default function CuentasPorCobrarView() {
                                         {['Efectivo', 'Tarjeta', 'Transferencia', 'Mixto', 'Crédito'].map((method) => {
                                             const isSelected = finalizePaymentMethod === method;
                                             const remToPay = Math.max(0, Number(finalizingSale.total || 0) - Number(finalizingSale.paid_amount || 0));
+                                            const isCreditLocked = method === 'Crédito' && isKioskLocked;
                                             return (
                                                 <button
                                                     key={method}
                                                     type="button"
                                                     onClick={() => {
+                                                        if (isCreditLocked) {
+                                                            requestSupervisorAuth("Finalizar pedido al Crédito (Cuentas por Cobrar)", () => {
+                                                                setFinalizePaymentMethod('Crédito');
+                                                            });
+                                                            return;
+                                                        }
                                                         setFinalizePaymentMethod(method as any);
                                                         if (method === 'Mixto') {
                                                             setFinalizeMixtoCashBs('');
@@ -2620,10 +2722,11 @@ export default function CuentasPorCobrarView() {
                                                     className={`py-2 px-2 border rounded-xl font-bold uppercase text-[9px] transition cursor-pointer ${
                                                         isSelected 
                                                             ? 'bg-emerald-600 border-emerald-500 text-white font-black shadow-md'
-                                                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-805 text-slate-500 hover:bg-slate-50'
+                                                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 hover:bg-slate-50'
                                                     }`}
+                                                    title={isCreditLocked ? "Requiere autorización de supervisor en Modo Kiosco" : undefined}
                                                 >
-                                                    {method === 'Transferencia' ? 'QR / Transf.' : method}
+                                                    {method === 'Transferencia' ? 'QR / Transf.' : `${method}${isCreditLocked ? ' 🔒' : ''}`}
                                                 </button>
                                             );
                                         })}
@@ -2729,14 +2832,14 @@ export default function CuentasPorCobrarView() {
                                     <button
                                         type="button"
                                         onClick={() => setFinalizingSale(null)}
-                                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-850 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 font-bold uppercase text-[10px] tracking-wider rounded-xl cursor-pointer transition"
+                                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 font-bold uppercase text-[10px] tracking-wider rounded-xl cursor-pointer transition"
                                     >
                                         Cancelar
                                     </button>
                                     <button
                                         type="submit"
                                         disabled={isFinalizing}
-                                        className="flex-1 py-2.5 bg-emerald-605 hover:bg-emerald-500 text-white font-black uppercase text-[10px] tracking-wider rounded-xl shadow-md shadow-emerald-500/10 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                        className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase text-[10px] tracking-wider rounded-xl shadow-md shadow-emerald-500/10 flex items-center justify-center gap-1.5 transition cursor-pointer"
                                     >
                                         {isFinalizing ? "Finalizando..." : "Registrar Entrega"}
                                     </button>
@@ -2910,7 +3013,7 @@ export default function CuentasPorCobrarView() {
                                                     className={`py-2 px-2 border rounded-xl font-bold uppercase text-[9px] transition cursor-pointer ${
                                                         isSelected 
                                                             ? 'bg-emerald-600 border-emerald-500 text-white font-black shadow-md shadow-emerald-500/15'
-                                                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-805 text-slate-500 dark:text-slate-400 hover:bg-slate-50'
+                                                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-50'
                                                     }`}
                                                 >
                                                     {method === 'Transferencia' ? 'QR / Transf.' : method}
@@ -2984,14 +3087,14 @@ export default function CuentasPorCobrarView() {
                                     <button
                                         type="button"
                                         onClick={() => setSelectedDebt(null)}
-                                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-705 font-bold uppercase rounded-xl transition cursor-pointer text-[10px] text-center uppercase tracking-wide dark:bg-slate-900 dark:text-slate-350"
+                                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold uppercase rounded-xl transition cursor-pointer text-[10px] text-center uppercase tracking-wide dark:bg-slate-900 dark:text-slate-300"
                                     >
                                         Cancelar
                                     </button>
                                     <button
                                         type="submit"
                                         disabled={paying}
-                                        className="flex-1 py-2.5 bg-emerald-650 hover:bg-emerald-600 text-white font-black uppercase rounded-xl shadow-lg shadow-emerald-500/15 disabled:opacity-50 transition cursor-pointer text-[10px]"
+                                        className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black uppercase rounded-xl shadow-lg shadow-emerald-500/15 disabled:opacity-50 transition cursor-pointer text-[10px]"
                                     >
                                         {paying ? 'Procesando...' : 'Aplicar Abono'}
                                     </button>

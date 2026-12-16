@@ -213,7 +213,8 @@ const InventorySearchInput = React.memo(({
 export default function Inventory() {
     const { 
         products, fetchProducts, user, exchangeRate, roundBs, departments, fetchDepartments, view,
-        hasMoreProducts, loadMoreProducts, inventoryLock, fetchInventoryLockStatus
+        hasMoreProducts, loadMoreProducts, inventoryLock, fetchInventoryLockStatus,
+        isKioskLocked, requestSupervisorAuth
     } = useAppContext();
     const [loadingMoreProducts, setLoadingMoreProducts] = useState(false);
     const elasticScroll = useElasticScroll(true);
@@ -1096,6 +1097,9 @@ export default function Inventory() {
                 loadArrivalHistory();
             } else {
                 const err = await res.json();
+                if (res.status === 403 && (err?.requiresSupervisor || isKioskLocked)) {
+                    requestSupervisorAuth("Autorizar Entrada de Stock en Kiosco", () => {});
+                }
                 const friendlyMsg = err.message || (err.error === 'INVENTORY_COUNT_ACTIVE' 
                     ? `No se puede ingresar mercancía: Existe un Control Físico de Inventario activo (#${inventoryLock.activeCount?.id || ''}). Finaliza o cancela el control para habilitar el ingreso de stock.`
                     : (err.error || 'Error al procesar la entrada de stock'));
@@ -1765,7 +1769,7 @@ export default function Inventory() {
                     name: groupName.trim(),
                     description: groupDescription.trim(),
                     color: groupColor,
-                    productIds: payloadIds,
+                    product_ids: payloadIds,
                     user_id: user?.id,
                     user_name: user?.name || user?.username
                 })
@@ -1799,7 +1803,7 @@ export default function Inventory() {
                     name: group.name,
                     description: group.description,
                     color: group.color,
-                    productIds: mergedIds
+                    product_ids: mergedIds
                 })
             });
             if (res.ok) {
@@ -1896,23 +1900,44 @@ export default function Inventory() {
         if (selectedProductIds.length === 0) return;
         setIsSubmittingBulk(true);
         try {
+            const adjustments: Record<string, any> = {};
+            const numericVal = parseFloat(bulkValue) || 0;
+            if (bulkField === 'category') {
+                adjustments.category = bulkCategory.trim();
+            } else if (bulkField === 'stock_alarm') {
+                adjustments.stock_alarm = Math.max(0, Math.round(numericVal));
+            } else if (bulkField === 'stock') {
+                adjustments.stock = {
+                    mode: bulkMode === 'exact' ? 'exact' : 'delta',
+                    value: Math.round(numericVal)
+                };
+            } else {
+                adjustments[bulkField] = {
+                    mode: bulkMode === 'fixed_delta' ? 'fixed' : bulkMode,
+                    value: numericVal,
+                    currency: bulkCurrency,
+                    rounding: bulkRounding
+                };
+            }
+
             const res = await fetch('/api/products/bulk-adjust', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    productIds: selectedProductIds,
-                    field: bulkField,
-                    mode: bulkMode,
-                    currency: bulkCurrency,
-                    value: bulkField === 'category' ? bulkCategory.trim() : parseFloat(bulkValue) || 0,
-                    rounding: bulkRounding,
+                    product_ids: selectedProductIds,
+                    adjustments,
                     reason: bulkReason.trim() || 'Ajuste masivo de inventario',
                     user_id: user?.id,
                     user_name: user?.name || user?.username
                 })
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || "Error al aplicar ajuste masivo");
+            if (!res.ok) {
+                if (res.status === 403 && (data?.requiresSupervisor || isKioskLocked)) {
+                    requestSupervisorAuth("Autorizar Ajuste Masivo de Inventario", () => {});
+                }
+                throw new Error(data.error || "Error al aplicar ajuste masivo");
+            }
             showNotification(`¡Ajuste masivo completado! ${data.updatedCount || selectedProductIds.length} productos actualizados.`, "success");
             setIsBulkAdjustModalOpen(false);
             setBulkStep(1);

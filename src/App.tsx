@@ -232,13 +232,22 @@ function AppLayout() {
         }
     };
 
-    
+    const canAccessPendingSales =
+        hasPermission(user, 'create_pending_sales') ||
+        hasPermission(user, 'edit_pending_sales') ||
+        hasPermission(user, 'complete_pending_sales') ||
+        hasPermission(user, 'view_pending_sales');
+    const canAccessCredits = !isKioskLocked && hasPermission(user, 'manage_credits');
+
     useLayoutEffect(() => {
         const allowedKioskViews = ['pos', 'cajas', 'historial_ventas', 'conteo_fisico'];
+        if (canAccessPendingSales) {
+            allowedKioskViews.push('cuentas_por_cobrar', 'ventas_pendientes');
+        }
         if (isKioskLocked && !allowedKioskViews.includes(view)) {
             setView('pos');
         }
-    }, [isKioskLocked, view, setView]);
+    }, [isKioskLocked, view, setView, canAccessPendingSales]);
     useEffect(() => {
         if (user) {
             startAutoBackupScheduler("23:55", (msg, type) => {
@@ -442,8 +451,8 @@ function AppLayout() {
                     setReleaseNotes(serverInfo.releaseNotes || "");
                     setShowUpdateWarning(true);
 
-                    // Trigger brief 3s Hot-Swap countdown on the top bar if not in anti-loop cooldown
-                    if (shouldTriggerAutoReload()) {
+                    // Trigger brief 3s Hot-Swap countdown only on actual semver upgrades
+                    if (comparison.clientVersion !== comparison.serverVersion && shouldTriggerAutoReload()) {
                         console.log(`[PWA Update] Nueva versión detectada (${comparison.clientVersion} -> ${comparison.serverVersion}). Iniciando actualización Hot-Swap...`);
                         setUpdateCountdown(3);
                     }
@@ -473,7 +482,7 @@ function AppLayout() {
                     setReleaseNotes(data.release_notes || "");
                     setShowUpdateWarning(true);
 
-                    if (shouldTriggerAutoReload()) {
+                    if (comparison.clientVersion !== comparison.serverVersion && shouldTriggerAutoReload()) {
                         setUpdateCountdown(3);
                     }
                 }
@@ -545,6 +554,7 @@ function AppLayout() {
     }, [view, user]);
 
     const isUpdateGateActive = Boolean(updateAvailable || showUpdateWarning || hasPwaUpdate);
+    const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
     const isOfflineGateActive = Boolean(isOffline);
     const [retryingConnection, setRetryingConnection] = useState(false);
 
@@ -598,50 +608,43 @@ function AppLayout() {
 
     const mandatoryGatesOverlay = (
         <>
-            {/* FULL-SCREEN MANDATORY UPDATE GATE (Blocks entire app until updated to latest server version) */}
-            {isUpdateGateActive && (
-                <div className="fixed inset-0 z-[9999] bg-slate-950/95 backdrop-blur-xl flex items-center justify-center p-4 select-none">
-                    <div className="max-w-md w-full bg-slate-900 border border-indigo-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl text-white flex flex-col items-center text-center gap-5">
-                        <div className="w-16 h-16 rounded-2xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400 shadow-lg">
-                            <RefreshCw size={32} className={isRefreshing ? "animate-spin text-indigo-300" : "animate-pulse"} />
-                        </div>
-                        <div className="space-y-2">
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-widest bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-mono">
-                                Actualización Obligatoria · v{serverVersion || pwaVersionInfo.latestVersion || CLIENT_VERSION}
+            {/* NON-BLOCKING HOT-SWAP UPDATE BAR (Never blocks POS checkout or screen interaction) */}
+            {isUpdateGateActive && !dismissedUpdateBanner && (
+                <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[80] max-w-md w-[calc(100%-1.5rem)] bg-slate-900/95 backdrop-blur-md border border-indigo-500/40 rounded-2xl px-4 py-2.5 shadow-2xl text-white flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <RefreshCw size={16} className={isRefreshing ? "animate-spin text-indigo-300 shrink-0" : "text-indigo-400 shrink-0"} />
+                        <div className="min-w-0">
+                            <span className="block text-[10px] font-black uppercase tracking-wider text-indigo-300 truncate">
+                                Actualización Disponible · v{serverVersion || pwaVersionInfo.latestVersion || CLIENT_VERSION}
                             </span>
-                            <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                                Nueva Versión del Sistema Requerida
-                            </h2>
-                            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                                Para proteger la integridad de la <strong>Base de Datos Principal</strong>, el inventario y los registros de caja, es obligatorio actualizar tu dispositivo a la última versión antes de operar.
-                            </p>
-                            {releaseNotes && (
-                                <p className="text-[11px] font-mono text-indigo-200/90 bg-indigo-950/60 border border-indigo-500/20 rounded-xl px-3 py-2 mt-2">
-                                    {releaseNotes}
-                                </p>
-                            )}
+                            <span className="block text-[11px] text-slate-300 truncate">
+                                {releaseNotes || "Nueva compilación lista para aplicar sin perder tu carrito."}
+                            </span>
                         </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
                         <button
                             type="button"
                             disabled={isRefreshing}
                             onClick={() => handleForceUpdate(serverVersion || pwaVersionInfo.latestVersion, serverBuildTime)}
-                            className="w-full py-3.5 px-5 bg-indigo-600 hover:bg-indigo-500 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-xl shadow-indigo-600/30 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition cursor-pointer disabled:opacity-60"
                         >
-                            <RefreshCw size={16} className={isRefreshing ? "animate-spin" : ""} />
-                            <span>
-                                {isRefreshing
-                                    ? "Purificando Caché y Actualizando..."
-                                    : updateCountdown !== null && updateCountdown > 0
-                                    ? `Actualizar Ahora (${updateCountdown}s)`
-                                    : "Actualizar Ahora a la Última Versión"}
-                            </span>
+                            {isRefreshing ? "Actualizando..." : "Actualizar"}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setDismissedUpdateBanner(true)}
+                            className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-white/10 transition cursor-pointer"
+                            title="Posponer aviso"
+                        >
+                            <X size={14} />
                         </button>
                     </div>
                 </div>
             )}
 
             {/* FULL-SCREEN MANDATORY ONLINE CONNECTION GATE (Blocks app when offline to prevent stale cache conflicts while preserving active cart) */}
-            {!isUpdateGateActive && isOfflineGateActive && (
+            {isOfflineGateActive && (
                 <div className="fixed inset-0 z-[9998] bg-slate-950/95 backdrop-blur-xl flex items-center justify-center p-4 select-none">
                     <div className="max-w-md w-full bg-slate-900 border border-rose-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl text-white flex flex-col items-center text-center gap-5">
                         <div className="w-16 h-16 rounded-2xl bg-rose-600/20 border border-rose-500/40 flex items-center justify-center text-rose-400 shadow-lg">
@@ -721,7 +724,7 @@ function AppLayout() {
                 className={`w-full flex items-center gap-3.5 px-4.5 py-3 rounded-2xl font-bold text-xs uppercase tracking-wide cursor-pointer relative overflow-hidden transition-colors duration-205 group ${
                     isActive 
                         ? 'text-[#2563eb] dark:text-[#38bdf8]' 
-                        : 'text-slate-600 dark:text-slate-350 hover:text-[#1d4ed8] dark:hover:text-[#38bdf8]'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-[#1d4ed8] dark:hover:text-[#38bdf8]'
                 }`}
             >
                 {/* Elastic physical sliding pill backdrop */}
@@ -783,7 +786,7 @@ function AppLayout() {
     };
 
     const collapsedSidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-850/40 py-3 px-2">
+        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 py-3 px-2">
             <div className="flex flex-col items-center gap-3">
                 <div className="flex flex-col items-center gap-2">
                     <button
@@ -803,7 +806,7 @@ function AppLayout() {
                     {renderCollapsedNavItem('inicio', 'Inicio', Home)}
                     {renderCollapsedNavItem('pos', 'Vender / Terminal POS', ShoppingCart)}
                     {renderCollapsedNavItem('historial_ventas', 'Historial de Ventas', Receipt, 'view_sales')}
-                    {renderCollapsedNavItem('ventas_pendientes', 'Créditos / Cuentas por Cobrar', Clock, 'manage_credits')}
+                    {(canAccessCredits || canAccessPendingSales) && renderCollapsedNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
                     {renderCollapsedNavItem('productos', 'Inventario de Productos', PackageSearch, 'view_inventory')}
                     {renderCollapsedNavItem('departamentos', 'Departamentos', Folder, 'view_inventory')}
                     {(hasPermission(user, 'view_inventory') || hasPermission(user, 'physical_control_checklist')) && renderCollapsedNavItem('conteo_fisico', 'Control Físico de Inventario', ClipboardCheck)}
@@ -846,16 +849,16 @@ function AppLayout() {
     );
 
     const sidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-850/40">
+        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-800/40">
             <div>
                 {/* Header logo container */}
-                <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-850/60 flex items-center justify-between">
+                <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                         <div className="w-8 h-8 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-xl shadow-blue-500/15">
                             <Store size={16} className="animate-pulse" />
                         </div>
                         <div className="flex flex-col">
-                            <span className="font-sans font-black text-slate-850 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
+                            <span className="font-sans font-black text-slate-800 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
                             <div className="mt-1">
                                 <OfflineStatusHUD variant="badge" />
                             </div>
@@ -894,7 +897,7 @@ function AppLayout() {
                                 if (theme === 'rgb') setTheme('emerald');
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                !darkMode && theme !== 'rgb' ? 'text-[#1e293b]' : 'text-slate-455 hover:text-slate-200'
+                                !darkMode && theme !== 'rgb' ? 'text-[#1e293b]' : 'text-slate-400 hover:text-slate-200'
                             }`}
                         >
                             {!darkMode && theme !== 'rgb' && (
@@ -958,7 +961,7 @@ function AppLayout() {
                         <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Principal</span>
                         {renderNavItem('inicio', 'Inicio', Home)}
                         {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
-                        {renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock, 'manage_credits')}
+                        {(canAccessCredits || canAccessPendingSales) && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
                         {renderNavItem('historial_ventas', 'Historial Ventas', Receipt, 'view_sales')}
                     </div>
 
@@ -989,13 +992,13 @@ function AppLayout() {
             </div>
 
             {/* User Profile module matching Image 1 */}
-            <div className="p-4 border-t border-slate-100 dark:border-slate-850/60 bg-slate-50/50 dark:bg-black/10 flex flex-col gap-3">
+            <div className="p-4 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/10 flex flex-col gap-3">
                 <div className="flex items-center gap-3">
                     <div className="w-9 h-9 rounded-full bg-indigo-50 dark:bg-indigo-950 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-550/15">
                         <span className="font-extrabold text-sm uppercase">{(user?.username || 'R')[0]}</span>
                     </div>
                     <div className="flex flex-col min-w-0 flex-1">
-                        <span className="font-black text-slate-805 dark:text-white text-xs truncate leading-none">@{user?.username || 'roby'}</span>
+                        <span className="font-black text-slate-800 dark:text-white text-xs truncate leading-none">@{user?.username || 'roby'}</span>
                         <span className="bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/5 dark:text-emerald-400 text-[8px] font-black uppercase px-2 py-0.5 rounded-lg border border-emerald-500/10 w-max mt-1.5 tracking-wider">
                             Propietario
                         </span>
@@ -1008,14 +1011,14 @@ function AppLayout() {
                 <div className="grid grid-cols-2 gap-2 mt-1">
                     <button 
                         onClick={() => setShowDevicesModal(true)}
-                        className="py-2 border border-slate-205 dark:border-slate-800 rounded-xl text-[10px] font-extrabold uppercase text-slate-605 hover:bg-slate-50 dark:hover:bg-slate-850 transition flex items-center justify-center gap-1.5 cursor-pointer dark:text-slate-350"
+                        className="py-2 border border-slate-200 dark:border-slate-800 rounded-xl text-[10px] font-extrabold uppercase text-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 transition flex items-center justify-center gap-1.5 cursor-pointer dark:text-slate-300"
                     >
                         <Smartphone size={11} />
                         Dispositivos
                     </button>
                     <button 
                         onClick={handleSafeLogout}
-                        className="py-2 border border-slate-205 dark:border-slate-800 rounded-xl text-[10px] font-extrabold uppercase text-rose-500 hover:bg-rose-500/5 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="py-2 border border-slate-200 dark:border-slate-800 rounded-xl text-[10px] font-extrabold uppercase text-rose-500 hover:bg-rose-500/5 transition flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                         <LogOut size={11} />
                         Salir
@@ -1027,7 +1030,7 @@ function AppLayout() {
                         onClick={() => {
                             safeDispatchEvent('open-ai-quick-commands');
                         }}
-                        className="w-full mt-2.5 py-2 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-750 hover:to-indigo-850 text-white border border-indigo-505/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-500/10"
+                        className="w-full mt-2.5 py-2 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-750 hover:to-indigo-850 text-white border border-indigo-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-500/10"
                     >
                         <Sparkles size={11} className="text-amber-300 animate-pulse" />
                         Comandos Rápidos IA
@@ -1085,16 +1088,16 @@ function AppLayout() {
     );
 
     const kioskSidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-850/40">
+        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-800/40">
             <div>
                 {/* Header logo container */}
-                <div className="p-5 border-b border-slate-100 dark:border-slate-850/60 flex items-center justify-between">
+                <div className="p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
                         <div className="w-8 h-8 rounded-xl bg-amber-500 flex items-center justify-center text-white shadow-xl shadow-amber-500/15">
                             <Store size={16} className="animate-pulse" />
                         </div>
                         <div className="flex flex-col">
-                            <span className="font-sans font-black text-slate-850 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
+                            <span className="font-sans font-black text-slate-800 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
                             <div className="mt-1">
                                 <OfflineStatusHUD variant="badge" />
                             </div>
@@ -1131,7 +1134,7 @@ function AppLayout() {
                                 if (theme === 'rgb') setTheme('emerald');
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                !darkMode && theme !== 'rgb' ? 'text-[#1e293b]' : 'text-slate-455 hover:text-slate-200'
+                                !darkMode && theme !== 'rgb' ? 'text-[#1e293b]' : 'text-slate-400 hover:text-slate-200'
                             }`}
                         >
                             {!darkMode && theme !== 'rgb' && (
@@ -1192,6 +1195,7 @@ function AppLayout() {
                     <div className="flex flex-col gap-1">
                         <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Funciones</span>
                         {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
+                        {canAccessPendingSales && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes', Clock)}
                         {renderNavItem('cajas', 'Mi Caja', Landmark)}
                         {renderNavItem('historial_ventas', 'Mis Ventas de Hoy', Receipt)}
                         {renderNavItem('conteo_fisico', 'Conteo Físico', ClipboardCheck)}
@@ -1200,7 +1204,7 @@ function AppLayout() {
             </div>
 
             {/* User credentials log info and safe exit */}
-            <div className="p-3.5 border-t border-slate-100 dark:border-slate-850/60 bg-slate-50/50 dark:bg-black/15">
+            <div className="p-3.5 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/15">
                 {hasPwaUpdate && (
                     <button
                         onClick={handlePwaPrimaryAction}
@@ -1220,12 +1224,12 @@ function AppLayout() {
                         )}
                     </button>
                 )}
-                <div className="flex items-center gap-3 p-2 bg-white dark:bg-[#0c111e]/50 border border-slate-200/50 dark:border-slate-850/40 rounded-2xl shadow-xs">
+                <div className="flex items-center gap-3 p-2 bg-white dark:bg-[#0c111e]/50 border border-slate-200/50 dark:border-slate-800/40 rounded-2xl shadow-xs">
                     <div className="w-9 h-9 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center font-bold text-sm uppercase">
                         {user?.username ? user.username.slice(0, 2) : 'OP'}
                     </div>
                     <div className="flex-1 min-w-0">
-                        <p className="text-xs font-black text-slate-805 dark:text-white truncate uppercase">{user?.username || 'Invitado'}</p>
+                        <p className="text-xs font-black text-slate-800 dark:text-white truncate uppercase">{user?.username || 'Invitado'}</p>
                         <p className="text-[8.5px] font-extrabold text-amber-500 font-mono mt-0.5 uppercase tracking-wider">Cajero Kiosko</p>
                     </div>
                     <div className="flex items-center gap-1">
@@ -1345,7 +1349,7 @@ function AppLayout() {
                                     <span className="text-[9px] font-extrabold text-slate-400 dark:text-slate-500 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Principal</span>
                                     {renderNavItem('inicio', 'Inicio', Home)}
                                     {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
-                                    {renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock, 'manage_credits')}
+                                    {(canAccessCredits || canAccessPendingSales) && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
                                     {renderNavItem('historial_ventas', 'Historial Ventas', Receipt)}
                                 </motion.div>
 
@@ -1389,7 +1393,7 @@ function AppLayout() {
                                         hidden: { opacity: 0, y: -8 },
                                         visible: { opacity: 1, y: 0 }
                                     }}
-                                    className="p-3.5 border-t border-slate-100 dark:border-slate-850/60 bg-slate-50/50 dark:bg-black/15 rounded-2xl flex flex-col gap-3 mt-1"
+                                    className="p-3.5 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/15 rounded-2xl flex flex-col gap-3 mt-1"
                                 >
                                     <div className="flex items-center justify-between">
                                         <div className="flex items-center gap-3">
@@ -1397,7 +1401,7 @@ function AppLayout() {
                                                 <span className="font-extrabold text-xs uppercase">{(user?.username || 'R')[0]}</span>
                                             </div>
                                             <div className="flex flex-col">
-                                                <span className="font-black text-slate-805 dark:text-white text-xs">@{user?.username || 'roby'}</span>
+                                                <span className="font-black text-slate-800 dark:text-white text-xs">@{user?.username || 'roby'}</span>
                                                 <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">Operario Activo</span>
                                             </div>
                                         </div>
@@ -1411,7 +1415,7 @@ function AppLayout() {
                                                 setShowDevicesModal(true);
                                                 setMobileSidebarOpen(false);
                                             }}
-                                            className="py-2.5 border border-slate-205 dark:border-slate-800 rounded-xl font-bold uppercase text-slate-650 hover:bg-slate-50 dark:hover:bg-slate-850 transition flex items-center justify-center gap-1.5 cursor-pointer dark:text-slate-350"
+                                            className="py-2.5 border border-slate-200 dark:border-slate-800 rounded-xl font-bold uppercase text-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 transition flex items-center justify-center gap-1.5 cursor-pointer dark:text-slate-300"
                                         >
                                             <Smartphone size={10} />
                                             Dispositivos
@@ -1423,7 +1427,7 @@ function AppLayout() {
                                                     await setUser(null);
                                                 }
                                             }}
-                                            className="py-2.5 border border-slate-205 dark:border-slate-800 rounded-xl font-bold uppercase text-rose-500 hover:bg-rose-500/5 transition flex items-center justify-center gap-1.5 cursor-pointer"
+                                            className="py-2.5 border border-slate-200 dark:border-slate-800 rounded-xl font-bold uppercase text-rose-500 hover:bg-rose-500/5 transition flex items-center justify-center gap-1.5 cursor-pointer"
                                         >
                                             <LogOut size={10} />
                                             Salir
@@ -1436,7 +1440,7 @@ function AppLayout() {
                                                 setMobileSidebarOpen(false);
                                                 safeDispatchEvent('open-ai-quick-commands');
                                             }}
-                                            className="w-full mt-2 py-2.5 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-850 text-white border border-indigo-505/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-505/10"
+                                            className="w-full mt-2 py-2.5 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-850 text-white border border-indigo-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-500/10"
                                         >
                                             <Sparkles size={11} className="text-amber-300 animate-pulse" />
                                             Comandos Rápidos IA
@@ -1649,9 +1653,9 @@ function AppLayout() {
                             <React.Suspense fallback={<LoadingViewFallback />}>
                                 {view === 'inicio' && (!isKioskLocked ? <InicioView /> : <POS />)}
                                 {view === 'pos' && <POS />}
-                                {view === 'ventas_pendientes' && !isKioskLocked && hasPermission(user, 'manage_credits') && <CuentasPorCobrarView />}
+                                {view === 'ventas_pendientes' && (canAccessCredits || canAccessPendingSales) && <CuentasPorCobrarView />}
                                 {view === 'historial_ventas' && (hasPermission(user, 'view_sales') || isKioskLocked) && <HistorialVentasView />}
-                                {view === 'cuentas_por_cobrar' && !isKioskLocked && hasPermission(user, 'manage_credits') && <CuentasPorCobrarView />}
+                                {view === 'cuentas_por_cobrar' && (canAccessCredits || canAccessPendingSales) && <CuentasPorCobrarView />}
                                 {(view === 'productos' || view === 'inventario') && !isKioskLocked && hasPermission(user, 'view_inventory') && <Inventory />}
                                 {view === 'auditoria' && !isKioskLocked && hasPermission(user, 'view_audit') && <AuditoriaView />}
                                 {view === 'departamentos' && !isKioskLocked && hasPermission(user, 'view_inventory') && <DepartamentosView />}
@@ -1697,7 +1701,7 @@ function AppLayout() {
                         </button>
                         <button
                             onClick={() => {
-                                if (hasPermission(user, 'manage_credits')) {
+                                if (canAccessCredits || canAccessPendingSales) {
                                     setView('cuentas_por_cobrar');
                                 } else {
                                     setView('historial_ventas');
@@ -1743,66 +1747,79 @@ function AppLayout() {
 
                 {/* Touch-optimized Bottom Navigation Bar for Kiosk Mobile */}
                 {isKioskLocked && (
-                    <div className="md:hidden landscape-hide fixed bottom-0 left-0 right-0 h-16 bg-white dark:bg-[#0c111e] border-t border-slate-200/80 dark:border-slate-850/80 flex justify-around items-center z-50 px-2 safe-area-bottom shadow-2xl select-none">
+                    <div className="md:hidden landscape-hide fixed bottom-0 left-0 right-0 h-16 bg-white dark:bg-[#0c111e] border-t border-slate-200/80 dark:border-slate-800/80 flex justify-around items-center z-50 px-1 safe-area-bottom shadow-2xl select-none">
                         <button
                             onClick={() => setView('pos')}
-                            className={`flex flex-col items-center justify-center gap-1 flex-1 py-1 transition-colors touch-target ${
+                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
                                 view === 'pos' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
-                            <ShoppingCart size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Ventas</span>
+                            <ShoppingCart size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Ventas</span>
                         </button>
+                        {canAccessPendingSales && (
+                            <button
+                                onClick={() => setView('cuentas_por_cobrar')}
+                                className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                                    view === 'cuentas_por_cobrar' || view === 'ventas_pendientes'
+                                        ? 'text-blue-600 dark:text-[#38bdf8]' 
+                                        : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
+                                }`}
+                            >
+                                <Clock size={17} />
+                                <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Pendient.</span>
+                            </button>
+                        )}
                         <button
                             onClick={() => setView('cajas')}
-                            className={`flex flex-col items-center justify-center gap-1 flex-1 py-1 transition-colors touch-target ${
+                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
                                 view === 'cajas' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
-                            <Landmark size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Mi Caja</span>
+                            <Landmark size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Mi Caja</span>
                         </button>
                         <button
                             onClick={() => setView('historial_ventas')}
-                            className={`flex flex-col items-center justify-center gap-1 flex-1 py-1 transition-colors touch-target ${
+                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
                                 view === 'historial_ventas' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
-                            <Receipt size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Historial</span>
+                            <Receipt size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Historial</span>
                         </button>
                         <button
                             onClick={() => setView('conteo_fisico')}
-                            className={`flex flex-col items-center justify-center gap-1 flex-1 py-1 transition-colors touch-target ${
+                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
                                 view === 'conteo_fisico' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
-                            <ClipboardCheck size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Conteo</span>
+                            <ClipboardCheck size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Conteo</span>
                         </button>
                         <button
                             type="button"
                             onClick={() => setIsSupervisorModalOpen(true)}
-                            className="flex flex-col items-center justify-center gap-1 flex-1 py-1 text-amber-500 hover:text-amber-600 cursor-pointer touch-target"
+                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 text-amber-500 hover:text-amber-600 cursor-pointer touch-target"
                             title="Desbloqueo de Supervisor"
                         >
-                            <ShieldCheck size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Superv.</span>
+                            <ShieldCheck size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Superv.</span>
                         </button>
                         <button
                             onClick={handleSafeLogout}
-                            className="flex flex-col items-center justify-center gap-1 flex-1 py-1 text-rose-500 hover:text-rose-600 cursor-pointer touch-target"
+                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 text-rose-500 hover:text-rose-600 cursor-pointer touch-target"
                         >
-                            <LogOut size={18} />
-                            <span className="text-[9px] font-black uppercase tracking-wider">Salir</span>
+                            <LogOut size={17} />
+                            <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Salir</span>
                         </button>
                     </div>
                 )}
@@ -1812,16 +1829,16 @@ function AppLayout() {
             {showDevicesModal && (
                 <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
                     <div className="absolute inset-0 bg-slate-950/45 backdrop-blur-xs" onClick={() => setShowDevicesModal(false)}></div>
-                    <div className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-205 dark:border-slate-850 p-6 max-w-sm w-full relative z-10 flex flex-col gap-4 shadow-xl select-none">
-                        <div className="flex items-center gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-850/60 text-indigo-500">
+                    <div className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 max-w-sm w-full relative z-10 flex flex-col gap-4 shadow-xl select-none">
+                        <div className="flex items-center gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800/60 text-indigo-500">
                             <Smartphone size={16} />
-                            <h3 className="font-extrabold text-xs uppercase tracking-wider text-slate-850 dark:text-white">Dispositivos Vinculados</h3>
+                            <h3 className="font-extrabold text-xs uppercase tracking-wider text-slate-800 dark:text-white">Dispositivos Vinculados</h3>
                         </div>
                         <p className="text-[10.5px] font-semibold text-slate-400 leading-normal">
                             Tu licencia premium activa de **GTR POS v2.0** permite conectar terminales móviles ilimitados (smartphones o tabletas) para la toma de comandas móviles en salón.
                         </p>
                         
-                        <div className="flex flex-col gap-2 border border-slate-100 dark:border-slate-850 p-2.5 rounded-2xl bg-slate-50/50 dark:bg-black/25">
+                        <div className="flex flex-col gap-2 border border-slate-100 dark:border-slate-800 p-2.5 rounded-2xl bg-slate-50/50 dark:bg-black/25">
                             <div className="flex items-center justify-between text-[11px] font-bold p-2 bg-white dark:bg-black/10 border border-slate-100 rounded-xl">
                                 <div className="flex flex-col">
                                     <span className="text-slate-800 dark:text-slate-200">Balanza de Caja RS-232</span>

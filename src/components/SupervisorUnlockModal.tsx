@@ -181,7 +181,7 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
                                 type="button"
                                 onClick={onClose}
                                 disabled={isLoading}
-                                className="flex-1 py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-bold text-xs hover:bg-slate-50 dark:hover:bg-slate-850 transition cursor-pointer"
+                                className="flex-1 py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-bold text-xs hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
                             >
                                 Cancelar
                             </button>

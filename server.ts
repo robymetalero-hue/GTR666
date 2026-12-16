@@ -349,30 +349,33 @@ async function startServer() {
         return originalSend.call(this, body);
       };
 
+      const reqIsSandbox = Boolean((req as any).isSandbox);
       res.on('finish', () => {
-        try {
-          const auditUser = (req as any).auditUser;
-          if (auditUser && auditUser.userId) {
-            insertSystemAuditLog({
-                event_type: 'SYSTEM_EVENT',
-                category: 'SECURITY',
-                module: 'API_ROUTER',
-                action: `${method} ${req.url}`,
-                severity: res.statusCode >= 400 ? 'WARNING' : 'INFO',
-                user_id: auditUser.userId,
-                user_name: auditUser.userName,
-                user_role: auditUser.userRole,
-                reason: `IP: ${auditUser.ipAddress}, Status: ${res.statusCode}`,
-                metadata: JSON.stringify({
-                    url: req.originalUrl,
-                    query: req.query,
-                    statusCode: res.statusCode
-                })
-            });
+        dbAsyncLocalStorage.run({ isSandbox: reqIsSandbox }, () => {
+          try {
+            const auditUser = (req as any).auditUser;
+            if (auditUser && auditUser.userId) {
+              insertSystemAuditLog({
+                  event_type: 'SYSTEM_EVENT',
+                  category: 'SECURITY',
+                  module: 'API_ROUTER',
+                  action: `${method} ${req.url}`,
+                  severity: res.statusCode >= 400 ? 'WARNING' : 'INFO',
+                  user_id: auditUser.userId,
+                  user_name: auditUser.userName,
+                  user_role: auditUser.userRole,
+                  reason: `IP: ${auditUser.ipAddress}, Status: ${res.statusCode}`,
+                  metadata: JSON.stringify({
+                      url: req.originalUrl,
+                      query: req.query,
+                      statusCode: res.statusCode
+                  })
+              });
+            }
+          } catch (e) {
+            console.error('Error logging api traceability', e);
           }
-        } catch (e) {
-          console.error('Error logging api traceability', e);
-        }
+        });
       });
     }
     next();
@@ -514,12 +517,13 @@ async function startServer() {
   };
 
   const isKioskLockedRequest = (req: any): boolean => {
+    if (hasValidSupervisorToken(req)) return false;
+
     const explicitLocked =
       String(req.headers['x-kiosk-locked'] || '').toLowerCase().trim() === 'true' ||
       String(req.query?.kiosk_locked || '').toLowerCase().trim() === 'true';
 
     if (explicitLocked) return true;
-    if (hasValidSupervisorToken(req)) return false;
 
     // Server-authoritative global Kiosk lock: cannot be bypassed by clearing localStorage or omitting headers
     if (getGlobalKioskModeEnabled()) return true;
@@ -662,7 +666,8 @@ async function startServer() {
 
       if (isKioskLockedRequest(req) && KIOSK_FORBIDDEN_STOCK_PERMISSIONS.has(permissionKey)) {
         return res.status(403).json({
-          error: `Operación bloqueada en Modo Kiosco (${permissionKey}). Desbloquee supervisión administrativa para modificar existencias o catálogo.`
+          error: `Operación bloqueada en Modo Kiosco (${permissionKey}). Desbloquee supervisión administrativa para modificar existencias o catálogo.`,
+          requiresSupervisor: true
         });
       }
 
@@ -4530,7 +4535,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   // Bulk adjustment of selected products (prices, costs, category, stock_alarm, or physical stock)
   app.post("/api/products/bulk-adjust", async (req, res) => {
     if (isKioskLockedRequest(req)) {
-      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite realizar ajustes masivos de inventario desde Kiosco." });
+      return res.status(403).json({
+        error: "Operación bloqueada en Modo Kiosco: no se permite realizar ajustes masivos de inventario desde Kiosco.",
+        requiresSupervisor: true
+      });
     }
     const {
       product_ids,
@@ -5883,6 +5891,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               }
             }
 
+            ensureSafeAutoincrementSequence(db, ['stock_arrivals', 'inventory_audit_logs']);
             const result = db.prepare('INSERT INTO stock_arrivals (product_id, quantity, arrival_price) VALUES (?, ?, ?)')
               .run(product_id, quantity, finalPrice);
 
@@ -8435,6 +8444,12 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: "No se puede procesar una venta sin artículos de compra en el carrito." });
     }
+    if (payment_method === 'Crédito' && isKioskLockedRequest(req)) {
+      return res.status(403).json({
+        error: "Operación bloqueada en Modo Kiosco: las ventas al Crédito requieren autorización de supervisor.",
+        requiresSupervisor: true
+      });
+    }
     if (payment_method === 'Crédito' && !client_id) {
       return res.status(400).json({ error: "Se requiere registrar o seleccionar un cliente para compras al crédito / cuentas por cobrar." });
     }
@@ -8711,59 +8726,64 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           const safePrice = rawPrice;
           expectedSubtotal += safeQty * safePrice;
 
-          if (!canModifyPrices) {
-            let matchesUnit = false;
-            let matchesBulk = false;
-            let officialUnitLabel = "";
-            let officialBulkLabel = "";
+          let matchesUnit = false;
+          let matchesBulk = false;
+          let officialUnitLabel = "";
+          let officialBulkLabel = "";
+          let officialUnitBob = 0;
+          let officialBulkBob = 0;
 
-            if (safeCurrency === 'USD') {
-              const officialUnit = Number(prodCheck.price_unit) || 0;
-              const officialBulk = Number(prodCheck.price_bulk) || 0;
-              officialUnitLabel = `${officialUnit.toFixed(2)} USD`;
-              officialBulkLabel = `${officialBulk.toFixed(2)} USD`;
-              matchesUnit = Math.abs(safePrice - officialUnit) < 0.01;
-              matchesBulk = Math.abs(safePrice - officialBulk) < 0.01;
-            } else {
-              // Exact roundCashBs formula from POS in Bolivianos (multiples of Bs. 0.50)
-              const unitUSD = Number(prodCheck.price_unit) || 0;
-              const bulkUSD = Number(prodCheck.price_bulk) || 0;
-              const officialUnitBs = roundCashBs(unitUSD * currentRate);
-              const officialBulkBs = roundCashBs(bulkUSD * currentRate);
-              officialUnitLabel = `${officialUnitBs.toFixed(2)} Bs`;
-              officialBulkLabel = `${officialBulkBs.toFixed(2)} Bs`;
+          if (safeCurrency === 'USD') {
+            const officialUnit = Number(prodCheck.price_unit) || 0;
+            const officialBulk = Number(prodCheck.price_bulk) || 0;
+            officialUnitLabel = `${officialUnit.toFixed(2)} USD`;
+            officialBulkLabel = `${officialBulk.toFixed(2)} USD`;
+            officialUnitBob = officialUnit * currentRate;
+            officialBulkBob = officialBulk * currentRate;
+            matchesUnit = Math.abs(safePrice - officialUnit) < 0.01;
+            matchesBulk = Math.abs(safePrice - officialBulk) < 0.01;
+          } else {
+            // Exact roundCashBs formula from POS in Bolivianos (multiples of Bs. 0.50)
+            const unitUSD = Number(prodCheck.price_unit) || 0;
+            const bulkUSD = Number(prodCheck.price_bulk) || 0;
+            const officialUnitBs = roundCashBs(unitUSD * currentRate);
+            const officialBulkBs = roundCashBs(bulkUSD * currentRate);
+            officialUnitLabel = `${officialUnitBs.toFixed(2)} Bs`;
+            officialBulkLabel = `${officialBulkBs.toFixed(2)} Bs`;
+            officialUnitBob = officialUnitBs;
+            officialBulkBob = officialBulkBs;
 
-              // Solo múltiplos de Bs. 0,50; no admitir el precio decimal sin redondear.
-              matchesUnit = Math.abs(safePrice - officialUnitBs) < 0.01;
-              matchesBulk = Math.abs(safePrice - officialBulkBs) < 0.01;
-            }
-
-            if (!matchesUnit && !matchesBulk) {
-              try {
-                insertSystemAuditLog({
-                  eventType: 'denegacion_acceso',
-                  category: 'ventas',
-                  module: 'seguridad',
-                  action: 'Intento de Venta con Precio no Autorizado',
-                  severity: 'critical',
-                  entityType: 'producto',
-                  entityId: item.product_id,
-                  entityName: prodCheck.name,
-                  userId: userRow?.id || user_id,
-                  userName: uName,
-                  userRole: uRole,
-                  reason: `Intento de registrar "${prodCheck.name}" a precio alterado (${safePrice} ${safeCurrency}) sin permiso edit_prices. Precio unitario oficial: ${officialUnitLabel} / Mayorista: ${officialBulkLabel}`,
-                  status: 'failed'
-                });
-              } catch (auditErr) {}
-
-              return res.status(403).json({
-                error: `Venta rechazada: No tienes autorización para alterar el precio unitario de "${prodCheck.name}". Precio oficial: ${officialUnitLabel} / Mayorista: ${officialBulkLabel}.`
-              });
-            }
+            // Solo múltiplos de Bs. 0,50; no admitir el precio decimal sin redondear.
+            matchesUnit = Math.abs(safePrice - officialUnitBs) < 0.01;
+            matchesBulk = Math.abs(safePrice - officialBulkBs) < 0.01;
           }
 
-          // Enforce sell_below_cost permission on effective unit price (including proportional ticket discount)
+          if (!canModifyPrices && !matchesUnit && !matchesBulk) {
+            try {
+              insertSystemAuditLog({
+                eventType: 'denegacion_acceso',
+                category: 'ventas',
+                module: 'seguridad',
+                action: 'Intento de Venta con Precio no Autorizado',
+                severity: 'critical',
+                entityType: 'producto',
+                entityId: item.product_id,
+                entityName: prodCheck.name,
+                userId: userRow?.id || effectiveUserId,
+                userName: uName,
+                userRole: uRole,
+                reason: `Intento de registrar "${prodCheck.name}" a precio alterado (${safePrice} ${safeCurrency}) sin permiso edit_prices. Precio unitario oficial: ${officialUnitLabel} / Mayorista: ${officialBulkLabel}`,
+                status: 'failed'
+              });
+            } catch (auditErr) {}
+
+            return res.status(403).json({
+              error: `Venta rechazada: No tienes autorización para alterar el precio unitario de "${prodCheck.name}". Precio oficial: ${officialUnitLabel} / Mayorista: ${officialBulkLabel}.`
+            });
+          }
+
+          // Enforce sell_below_cost permission on effective unit price (including proportional ticket discount),
+          // while allowing untouched official catalog prices even for low-margin catalog items or Bs. 0.50 rounding.
           const unitCostUsd = Number(prodCheck.price_cost) || 0;
           if (!canSellBelowCost && unitCostUsd > 0) {
             const lineSubtotalOrig = safeQty * safePrice;
@@ -8771,7 +8791,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             const effectiveUnitOrig = (lineSubtotalOrig - proratedDiscOrig) / safeQty;
             const effectiveUnitBob = safeCurrency === 'USD' ? effectiveUnitOrig * currentRate : effectiveUnitOrig;
             const minCostBob = unitCostUsd * currentRate;
-            if (effectiveUnitBob < minCostBob - 0.05) {
+            let effectiveMinBob = minCostBob;
+            if (matchesUnit && officialUnitBob > 0) {
+              effectiveMinBob = Math.min(effectiveMinBob, officialUnitBob);
+            }
+            if (matchesBulk && officialBulkBob > 0) {
+              effectiveMinBob = Math.min(effectiveMinBob, officialBulkBob);
+            }
+            if (effectiveUnitBob < effectiveMinBob - 0.05) {
               try {
                 insertSystemAuditLog({
                   eventType: 'denegacion_acceso',
@@ -8782,10 +8809,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
                   entityType: 'producto',
                   entityId: item.product_id,
                   entityName: prodCheck.name,
-                  userId: userRow?.id || user_id,
+                  userId: userRow?.id || effectiveUserId,
                   userName: uName,
                   userRole: uRole,
-                  reason: `Intento de vender "${prodCheck.name}" a Bs. ${effectiveUnitBob.toFixed(2)} por debajo de su costo en sistema (Bs. ${minCostBob.toFixed(2)}) sin permiso sell_below_cost.`,
+                  reason: `Intento de vender "${prodCheck.name}" a Bs. ${effectiveUnitBob.toFixed(2)} por debajo de su mínimo permitido (Bs. ${effectiveMinBob.toFixed(2)}) sin permiso sell_below_cost.`,
                   status: 'failed'
                 });
               } catch (_) {}
@@ -8949,7 +8976,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               entityType: 'producto',
               entityId: item.product_id,
               entityName: pName,
-              userId: user_id || 1,
+              userId: effectiveUserId,
               userName: uName,
               userRole: uRole,
               quantityBefore: beforeStock,
@@ -8966,7 +8993,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           }
 
           // --- CAJA ACUMULATIVA DE VENDEDORES (PARTE 4) ---
-          const activeUserId = Number(req.headers['x-user-id']) || Number(user_id) || 1;
+          const activeUserId = effectiveUserId;
           const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(activeUserId) as any;
           const sName = sellerRow?.username || 'Cajero';
 
@@ -9066,7 +9093,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               const cpResult = db.prepare(`
                 INSERT INTO credit_payments (account_receivable_id, amount, payment_method, user_id, notes)
                 VALUES (?, ?, ?, ?, ?)
-              `).run(arId, abonoValue, 'Efectivo', user_id || 1, 'Abono inicial de la venta');
+              `).run(arId, abonoValue, 'Efectivo', effectiveUserId, 'Abono inicial de la venta');
               cpId = cpResult.lastInsertRowid;
             }
           }
@@ -9107,7 +9134,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
                 entityType: 'venta',
                 entityId: saleId,
                 entityName: `Ticket Venta #${saleId}`,
-                userId: auditUser.userId || user_id,
+                userId: auditUser.userId || effectiveUserId,
                 userName: auditUser.userName || uName,
                 userRole: auditUser.userRole || uRole,
                 priceBefore: totalWasRecalculated ? clientSentTotal : safeTotal,
@@ -9276,7 +9303,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
   app.get("/api/accounts-receivable", (req, res) => {
     try {
       if (isKioskLockedRequest(req)) {
-        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: las cuentas por cobrar están restringidas en Kiosco." });
+        return res.status(403).json({
+          error: "Operación bloqueada en Modo Kiosco: las cuentas por cobrar requieren autorización de supervisor.",
+          requiresSupervisor: true
+        });
       }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
@@ -9304,7 +9334,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     const { id } = req.params;
     try {
       if (isKioskLockedRequest(req)) {
-        return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco." });
+        return res.status(403).json({
+          error: "Operación bloqueada en Modo Kiosco: el historial de créditos requiere autorización de supervisor.",
+          requiresSupervisor: true
+        });
       }
       const verifiedUser = (req as any).verifiedUser;
       const uRole = String(verifiedUser?.role || '').toLowerCase();
@@ -9329,7 +9362,10 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
   app.post("/api/accounts-receivable/:id/pay", async (req, res) => {
     if (isKioskLockedRequest(req)) {
-      return res.status(403).json({ error: "Operación bloqueada en Modo Kiosco: no se permite registrar abonos de crédito desde Kiosco." });
+      return res.status(403).json({
+        error: "Operación bloqueada en Modo Kiosco: los abonos de crédito requieren autorización de supervisor.",
+        requiresSupervisor: true
+      });
     }
     const { id } = req.params;
     const { amount, payment_method, user_id, notes } = req.body;
@@ -9343,6 +9379,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     if (!canManageCredits) {
       return res.status(403).json({ error: "No tienes autorización para registrar abonos a cuentas por cobrar." });
     }
+    const effectiveOperatorId = Number(verifiedUser?.id || user_id || 1);
 
     const payAmount = Number(amount);
     if (!Number.isFinite(payAmount) || payAmount <= 0) {
@@ -9468,7 +9505,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             const result = db.prepare(`
               INSERT INTO credit_payments (account_receivable_id, amount, currency, exchange_rate, debt_reduction, payment_method, user_id, notes, client_operation_id)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(id, actualPayReceived, payCurrency, payRate, actualDebtReduction, payment_method || 'Efectivo', user_id || 1, paymentNote, effectiveClientOpId);
+            `).run(id, actualPayReceived, payCurrency, payRate, actualDebtReduction, payment_method || 'Efectivo', effectiveOperatorId, paymentNote, effectiveClientOpId);
 
             db.prepare(`
               UPDATE accounts_receivable
@@ -9476,7 +9513,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               WHERE id = ?
             `).run(newPaidAmount, newRemainingAmount, newStatus, id);
 
-            const currentActiveUserId = Number(req.headers['x-user-id']) || Number(user_id) || 1;
+            const currentActiveUserId = effectiveOperatorId;
             const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(currentActiveUserId) as any;
             const sName = sellerRow?.username || 'Cajero';
 
@@ -9627,7 +9664,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         paymentMethod: payment_method || 'Efectivo',
         splitPayment: req.body?.split_payment || null,
         sellerUsername: verifiedUser?.username,
-        sellerId: Number(req.headers['x-user-id']) || Number(user_id) || verifiedUser?.id || 1,
+        sellerId: effectiveOperatorId,
         clientName: arClientRow?.name || null,
         remainingAmountBob: remBob
       }).catch(() => {});
@@ -9740,7 +9777,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     if (safeDiscountCheck > 0 && !isAdmin && userPerms.apply_discounts === false) {
       return res.status(403).json({ error: "No tienes autorización para aplicar descuentos en pedidos." });
     }
-    const canModifyPrices = isAdmin || (!isKioskLockedRequest(req) && (!!userPerms.modify_prices || !!userPerms.edit_prices));
+    const canModifyPrices = isAdmin || !!userPerms.modify_prices || !!userPerms.edit_prices;
     
     try {
       const rateRow = db.prepare('SELECT value FROM settings WHERE key = ?').get('exchange_rate') as any;
@@ -9998,7 +10035,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       if (!isAdmin && userPerms.edit_pending_sales === false) {
         return res.status(403).json({ error: "No tienes autorización para editar pedidos o ventas pendientes." });
       }
-      const canModifyPrices = isAdmin || (!isKioskReq && (!!userPerms.modify_prices || !!userPerms.edit_prices));
+      const canModifyPrices = isAdmin || !!userPerms.modify_prices || !!userPerms.edit_prices;
       const currentRate = Number(existing.exchange_rate || 6.96);
       const safeCurrency = existing.currency || 'BOB';
 
@@ -10479,6 +10516,12 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     if (!verifiedUser) {
       return res.status(401).json({ error: "Sesión requerida." });
     }
+    if (payment_method === 'Crédito' && isKioskLockedRequest(req)) {
+      return res.status(403).json({
+        error: "Operación bloqueada en Modo Kiosco: finalizar una venta al Crédito requiere autorización de supervisor.",
+        requiresSupervisor: true
+      });
+    }
     const uRole = String(verifiedUser.role || '').toLowerCase();
     const isAdmin = !isKioskLockedRequest(req) && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser.permissions === 'string' ? JSON.parse(verifiedUser.permissions || '{}') : verifiedUser.permissions) || {};
@@ -10532,12 +10575,29 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(400).json({ error: "El pedido no tiene artículos." });
       }
 
+      let resolvedClientId: number | null = client_id ? Number(client_id) : null;
+      if (resolvedClientId) {
+        const existingCliById = db.prepare('SELECT id FROM clients WHERE id = ?').get(resolvedClientId) as any;
+        if (!existingCliById) {
+          resolvedClientId = null;
+        }
+      }
+      if (!resolvedClientId && sale.client_name && String(sale.client_name).trim()) {
+        const existingCliByName = db.prepare('SELECT id FROM clients WHERE LOWER(trim(name)) = LOWER(trim(?))').get(String(sale.client_name).trim()) as any;
+        if (existingCliByName) {
+          resolvedClientId = Number(existingCliByName.id);
+        }
+      }
+      if (payment_method === 'Crédito' && !resolvedClientId && (!sale.client_name || !String(sale.client_name).trim())) {
+        return res.status(400).json({ error: "Se requiere asignar o registrar un cliente válido para finalizar una venta al crédito." });
+      }
+
       const safeRedeemedPoints = Math.max(0, Number(redeemed_points || 0));
       if (safeRedeemedPoints > 0) {
-        if (!client_id) {
+        if (!resolvedClientId) {
           return res.status(400).json({ error: "No se pueden canjear puntos de fidelidad sin asignar un cliente válido." });
         }
-        const clientPtsRow = db.prepare('SELECT points FROM clients WHERE id = ?').get(client_id) as any;
+        const clientPtsRow = db.prepare('SELECT points FROM clients WHERE id = ?').get(resolvedClientId) as any;
         const availablePts = Number(clientPtsRow?.points || 0);
         if (safeRedeemedPoints > availablePts) {
           return res.status(400).json({
@@ -10605,7 +10665,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         watchSnapshots: {
           pendingSales: [Number(id)],
           products: Array.from(demandByProduct.keys()),
-          clients: client_id ? [Number(client_id)] : [],
+          clients: resolvedClientId ? [Number(resolvedClientId)] : [],
           cashAccounts: 'all',
         },
         executeLocal: () => {
@@ -10667,8 +10727,8 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           }
         }
 
-        if (client_id && safeRedeemedPoints > 0) {
-          const lockedClient = db.prepare('SELECT points FROM clients WHERE id = ?').get(client_id) as any;
+        if (resolvedClientId && safeRedeemedPoints > 0) {
+          const lockedClient = db.prepare('SELECT points FROM clients WHERE id = ?').get(resolvedClientId) as any;
           const currentPts = Number(lockedClient?.points || 0);
           if (safeRedeemedPoints > currentPts) {
             const ptsErr = new Error(`Puntos insuficientes: el cliente dispone de ${currentPts} puntos y se intentó canjear ${safeRedeemedPoints}.`);
@@ -10677,8 +10737,18 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           }
         }
 
+        let effectiveClientIdForTx: number | null = resolvedClientId;
+        if (payment_method === 'Crédito' && !effectiveClientIdForTx && sale.client_name && String(sale.client_name).trim()) {
+          ensureSafeAutoincrementSequence(db, ['clients']);
+          const cliIns = db.prepare('INSERT INTO clients (name, phone, points) VALUES (?, ?, 0)').run(
+            String(sale.client_name).trim(),
+            sale.client_phone ? String(sale.client_phone).trim() : null
+          );
+          effectiveClientIdForTx = Number(cliIns.lastInsertRowid);
+        }
+
         const nowIso = getBoliviaISOString();
-        const result = saleInsert.run(safeTotal, safeDiscount, payment_method || 'Efectivo', effectiveOperatorId, client_id || null, safeRate, safeCurrency, nowIso);
+        const result = saleInsert.run(safeTotal, safeDiscount, payment_method || 'Efectivo', effectiveOperatorId, effectiveClientIdForTx, safeRate, safeCurrency, nowIso);
         finalSaleId = result.lastInsertRowid;
         
         for (const item of items) {
@@ -10748,14 +10818,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           });
         }
         
-        if (client_id) {
+        if (effectiveClientIdForTx) {
           if (safeRedeemedPoints > 0) {
-            db.prepare('UPDATE clients SET points = MAX(0, points - ?) WHERE id = ?').run(safeRedeemedPoints, client_id);
+            db.prepare('UPDATE clients SET points = MAX(0, points - ?) WHERE id = ?').run(safeRedeemedPoints, effectiveClientIdForTx);
           }
           const amountForPoints = safeCurrency === 'USD' ? (safeTotal * safeRate) : safeTotal;
           const pointsEarned = Math.floor(amountForPoints / 10);
           if (pointsEarned > 0) {
-            db.prepare('UPDATE clients SET points = points + ? WHERE id = ?').run(pointsEarned, client_id);
+            db.prepare('UPDATE clients SET points = points + ? WHERE id = ?').run(pointsEarned, effectiveClientIdForTx);
           }
         }
         
@@ -10773,6 +10843,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         let cashReceivedNow = 0;
 
         if (payment_method === 'Crédito') {
+          if (!effectiveClientIdForTx) {
+            const cliErr = new Error("Se requiere asignar o registrar un cliente válido para finalizar una venta al crédito.");
+            (cliErr as any).statusCode = 400;
+            throw cliErr;
+          }
           const safeInitialAbono = Number(initial_abono || 0);
           const totalAbonoValue = Math.min(safeTotal, accumulatedAbonos + safeInitialAbono);
           const debtValue = Math.max(0, safeTotal - totalAbonoValue);
@@ -10781,7 +10856,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           const arResult = db.prepare(`
             INSERT INTO accounts_receivable (sale_id, client_id, total_amount, paid_amount, remaining_amount, status, due_date)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-          `).run(finalSaleId, client_id || 1, safeTotal, totalAbonoValue, debtValue, statusVal, due_date || null);
+          `).run(finalSaleId, effectiveClientIdForTx, safeTotal, totalAbonoValue, debtValue, statusVal, due_date || null);
           arId = arResult.lastInsertRowid;
           
           const pendingPayments = db.prepare(`SELECT * FROM pending_sale_payments WHERE pending_sale_id = ?`).all(id) as any[];
@@ -10903,8 +10978,13 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             pending_sales: [id],
             inventory_audit_logs: inventoryAuditLogIds
           };
-          if (client_id) {
-            syncMap.clients = [client_id];
+          let txEffectiveClientId: number | null = resolvedClientId;
+          if (txEffectiveClientId === null && payment_method === 'Crédito') {
+            const insertedSale = db.prepare('SELECT client_id FROM sales WHERE id = ?').get(finalSaleId) as any;
+            if (insertedSale?.client_id) txEffectiveClientId = Number(insertedSale.client_id);
+          }
+          if (txEffectiveClientId) {
+            syncMap.clients = [txEffectiveClientId];
           }
           if (arId) {
             syncMap.accounts_receivable = [arId];

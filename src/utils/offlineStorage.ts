@@ -642,7 +642,9 @@ export async function performDailyDeepDeviceWipe(preserveAuth = false): Promise<
                 'last_logged_username',
                 'darkMode',
                 'theme',
-                'rgb_theme_settings'
+                'rgb_theme_settings',
+                'gtr_sandbox_mode',
+                'kioskMode'
             ];
             if (preserveAuth) {
                 keysToKeep.push('user', 'auth_token', 'gtr_session_date');
