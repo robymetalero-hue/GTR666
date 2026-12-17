@@ -152,20 +152,20 @@ const POSSearchInput = React.memo(({
     };
 
     return (
-        <div ref={containerRef} className="relative flex-1 w-full min-w-[200px] sm:min-w-[280px]">
-            <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-slate-400 pointer-events-none z-10">
+        <div ref={containerRef} className="relative flex-1 w-full min-w-0">
+            <span className="absolute inset-y-0 left-0 pl-3 sm:pl-3.5 flex items-center text-slate-400 pointer-events-none z-10">
                 {isSearching ? (
-                    <Loader2 size={16} className="animate-spin text-indigo-500" />
+                    <Loader2 size={15} className="animate-spin text-indigo-500" />
                 ) : (
-                    <Search size={16} />
+                    <Search size={15} />
                 )}
             </span>
             <input 
                 ref={inputRef}
                 type="text" 
                 id="search-input"
-                placeholder="Buscar por artículo, SKU, #ID, marca o categoría..." 
-                className="pl-10 pr-9 py-2.5 w-full bg-slate-50 dark:bg-black/20 border border-slate-200 dark:border-slate-800 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 dark:text-white text-xs sm:text-sm transition placeholder-slate-400 font-semibold shadow-inner"
+                placeholder="Buscar artículo, SKU, #ID o marca..." 
+                className="pl-9 sm:pl-10 pr-8 sm:pr-9 py-2 sm:py-2.5 w-full bg-slate-50 dark:bg-black/20 border border-slate-200 dark:border-slate-800 rounded-xl sm:rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 dark:text-white text-xs sm:text-sm transition placeholder-slate-400 font-semibold shadow-inner"
                 value={localVal}
                 onFocus={() => {
                     if (localVal.trim().length > 0) setShowSuggestions(true);
@@ -179,18 +179,18 @@ const POSSearchInput = React.memo(({
                 <button
                     type="button"
                     onClick={handleClear}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer z-10"
+                    className="absolute inset-y-0 right-0 pr-2.5 sm:pr-3 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer z-10"
                 >
                     <X size={15} />
                 </button>
             )}
 
-            {/* Live Autocomplete Suggestions Dropdown */}
+            {/* Live Autocomplete Suggestions Dropdown — bounded to 46dvh so short landscape screens stay scrollable */}
             {showSuggestions && localVal.trim().length > 0 && suggestions.length > 0 && (
-                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white dark:bg-[#0e1424] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden max-h-80 overflow-y-auto">
-                    <div className="px-3 py-1.5 bg-slate-100/80 dark:bg-slate-850/80 border-b border-slate-200/50 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">
+                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white dark:bg-[#0e1424] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden max-h-[min(19rem,46dvh)] overflow-y-auto overscroll-contain touch-momentum animate-in fade-in slide-in-from-top-1">
+                    <div className="sticky top-0 z-10 px-3 py-1.5 bg-slate-100/95 dark:bg-slate-900/95 backdrop-blur-xs border-b border-slate-200/50 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">
                         <span>Sugerencias ({Math.min(suggestions.length, 8)})</span>
-                        <span className="text-[9px] lowercase text-slate-400 font-normal">Click o Enter para agregar</span>
+                        <span className="text-[9px] lowercase text-slate-400 font-normal hidden sm:inline">Click o Enter para agregar</span>
                     </div>
                     {suggestions.slice(0, 8).map((prod, idx) => {
                         const priceBs = roundBs(prod.price_unit * (exchangeRate || 6.96)).toFixed(2);
@@ -2525,25 +2525,28 @@ export default function POS() {
         const totalItemsInCart = cart.reduce((acc, item) => acc + item.cartQuantity, 0);
 
         return (
-            <div className={`flex flex-col h-full ${isMobile ? 'bg-white dark:bg-[#0c111e]' : ''} select-none`}>
-                <div className="p-4.5 border-b border-slate-100 dark:border-slate-850 flex items-center justify-between shrink-0">
-                    <div className="flex items-center gap-2">
-                        <div className="w-7.5 h-7.5 rounded-xl bg-indigo-500/10 dark:bg-indigo-400/10 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-500/10">
+            <div className={`flex flex-col h-full min-h-0 overflow-hidden ${isMobile ? 'bg-white dark:bg-[#0c111e]' : ''} select-none`}>
+                <div className="pos-cart-header px-3.5 py-3 sm:p-4 border-b border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-7 h-7 rounded-xl bg-indigo-500/10 dark:bg-indigo-400/10 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-500/10 shrink-0">
                             <ShoppingCart size={13} />
                         </div>
-                        <h2 className="text-slate-800 dark:text-slate-100 text-xs font-black uppercase tracking-wider">Carrito de Compra</h2>
-                        <span className="bg-indigo-100 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 text-[10px] font-black px-2 py-0.5 rounded-full shrink-0">
+                        <h2 className="text-slate-800 dark:text-slate-100 text-xs font-black uppercase tracking-wider truncate">Carrito</h2>
+                        <span
+                            key={totalItemsInCart}
+                            className="bg-indigo-100 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 text-[10px] font-mono font-black px-2 py-0.5 rounded-full shrink-0 gtr-qty-pop"
+                        >
                             {totalItemsInCart} u
                         </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 shrink-0">
                         <button
                             onClick={() => setIsScannerOpen(true)}
-                            className="mr-1 shadow-xs border border-blue-100 hover:border-blue-500/40 bg-blue-50/50 hover:bg-blue-100 text-blue-600 dark:bg-blue-95/20 dark:hover:bg-blue-95/45 dark:text-blue-400 p-2.5 rounded-xl transition flex items-center justify-center gap-1.5 font-bold text-[9.5px] uppercase tracking-wide cursor-pointer h-[34px] shrink-0 active:scale-95 duration-100"
+                            className="shadow-xs border border-blue-100 hover:border-blue-500/40 bg-blue-50/50 hover:bg-blue-100 text-blue-600 dark:bg-blue-950/30 dark:hover:bg-blue-950/60 dark:border-blue-900/50 dark:text-blue-400 px-2.5 py-1.5 rounded-xl transition flex items-center justify-center gap-1.5 font-bold text-[9.5px] uppercase tracking-wide cursor-pointer h-[32px] shrink-0 active:scale-95 duration-100"
                             title="Escanear Código de Barras con Cámara"
                         >
-                            <Camera size={13} className="text-blue-500 dark:text-blue-400 animate-pulse-slow" />
-                            <span>Scanner</span>
+                            <Camera size={13} className="text-blue-500 dark:text-blue-400" />
+                            <span className="hidden xl:inline">Scanner</span>
                         </button>
                         
                         {(lastClearedCart || cartBackup) && cart.length === 0 && (
@@ -2613,9 +2616,9 @@ export default function POS() {
                     </div>
                 )}
 
-                {/* Items in active cart with elastic spring animations */}
+                {/* Items in active cart with true min-h-0 flex scroll so footer NEVER clips on short landscape screens */}
                 <div 
-                    className="flex-1 overflow-y-auto p-4 flex flex-col gap-3 min-h-[160px] scrollbar-none touch-momentum"
+                    className="pos-cart-items flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-3.5 flex flex-col gap-2.5 touch-momentum"
                     style={cartScroll.style}
                     {...cartScroll.touchHandlers}
                 >
@@ -3003,19 +3006,19 @@ export default function POS() {
                         </div>
                     )}
                 </div>
-                 {/* Subtotal & Action buttons: Simple, highly scannable, delegating details to Checkout */}
-                <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-[#0c111e] flex flex-col gap-2 shrink-0">
-                    <div className="flex justify-between items-center text-xs font-semibold text-slate-450 dark:text-slate-400">
+                 {/* Subtotal & Action buttons: Always visible in both portrait & short landscape */}
+                <div className="pos-cart-footer p-3.5 sm:p-4 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-[#0c111e] flex flex-col gap-2 shrink-0">
+                    <div className="flex justify-between items-center text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                         <span>Items en Carrito:</span>
                         <span className="font-mono font-bold text-slate-700 dark:text-slate-300">{cart.length} artículos</span>
                     </div>
-                    <div className="flex justify-between items-center border-t border-slate-100 dark:border-slate-800 pt-2 shrink-0">
-                        <span className="text-xs font-black text-slate-600 dark:text-slate-300 uppercase tracking-wide">SUBTOTAL PARCIAL:</span>
+                    <div className="flex justify-between items-center border-t border-slate-100 dark:border-slate-800 pt-1.5 shrink-0">
+                        <span className="text-[11px] font-black text-slate-600 dark:text-slate-300 uppercase tracking-wide">SUBTOTAL:</span>
                         <div className="flex flex-col items-end leading-none">
                             <span className="text-base font-black font-mono text-indigo-600 dark:text-indigo-400">
                                 Bs. {subtotal.toFixed(2)}
                             </span>
-                            <span className="text-[9.5px] font-mono font-extrabold text-slate-400 mt-1">
+                            <span className="text-[9.5px] font-mono font-extrabold text-slate-400 mt-0.5">
                                 $ {usdSubtotal.toFixed(2)} USD
                             </span>
                         </div>
@@ -3029,15 +3032,15 @@ export default function POS() {
                             setCashReceived("");
                             setIsCheckoutOpen(true);
                         }}
-                        className={`w-full py-3.5 mt-2 rounded-2xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition active:scale-95 duration-200 shadow-md ${
+                        className={`pos-cart-cta w-full py-3 mt-1 rounded-2xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition active:scale-95 duration-200 shadow-md ${
                             cart.length > 0
                                 ? 'gamer-rgb-glow text-white hover:shadow-xl cursor-pointer font-sans'
                                 : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed shadow-none font-sans'
                         }`}
                         id={isMobile ? "open-checkout-screen-btn-mobile" : "open-checkout-screen-btn"}
                     >
-                        <CheckCircle2 size={13} className="text-white animate-pulse" />
-                        <span>PROCEDER AL PAGO (Bs. {subtotal.toFixed(2)})</span>
+                        <CheckCircle2 size={14} className="text-white shrink-0" />
+                        <span className="font-mono truncate">COBRAR (Bs. {subtotal.toFixed(2)})</span>
                     </button>
 
                     <button
@@ -3049,15 +3052,15 @@ export default function POS() {
                             setPendingClientPhone("");
                             setIsPendingSaleModalOpen(true);
                         }}
-                        className={`w-full py-2.5 mt-1 rounded-2xl text-[10px] font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 transition active:scale-95 duration-200 border ${
+                        className={`pos-cart-cta w-full py-2 rounded-2xl text-[10px] font-extrabold uppercase tracking-wider flex items-center justify-center gap-1.5 transition active:scale-[0.98] duration-150 border ${
                             cart.length > 0
                                 ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border-amber-500/20 hover:border-amber-500/40 cursor-pointer'
                                 : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-600 border-transparent cursor-not-allowed'
                         }`}
                         id={isMobile ? "save-pending-sale-btn-mobile" : "save-pending-sale-btn"}
                     >
-                        <Truck size={12} className="animate-bounce" />
-                        <span>RETENER / VENTA PENDIENTE (ENVÍO)</span>
+                        <Truck size={12} className="shrink-0" />
+                        <span className="truncate">RETENER / VENTA PENDIENTE</span>
                     </button>
                 </div>
             </div>
@@ -3070,10 +3073,11 @@ export default function POS() {
             <AnimatePresence>
                 {receiptConfirmation && (
                     <motion.div
-                        initial={{ y: -300, opacity: 0, scale: 0.95 }}
+                        key="receipt-confirmation-banner"
+                        initial={{ y: -48, opacity: 0, scale: 0.96 }}
                         animate={{ y: 0, opacity: 1, scale: 1 }}
-                        exit={{ y: -300, opacity: 0, scale: 0.95 }}
-                        transition={{ type: "spring", damping: 25, stiffness: 120 }}
+                        exit={{ y: -32, opacity: 0, scale: 0.96 }}
+                        transition={{ type: "spring", damping: 28, stiffness: 380 }}
                         className="absolute top-4 left-1/2 -translate-x-1/2 z-50 w-full max-w-lg px-4"
                         id="receipt-generated-confirmation"
                     >
@@ -3083,7 +3087,7 @@ export default function POS() {
                             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-850 pb-3">
                                 <div className="flex items-center gap-3">
                                     <div className="p-2.5 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-2xl">
-                                        <CheckCircle2 className="w-6 h-6 animate-pulse" />
+                                        <CheckCircle2 className="w-6 h-6" />
                                     </div>
                                     <div>
                                         <h4 className="font-sans font-black text-xs text-emerald-600 dark:text-emerald-400 tracking-wider uppercase">¡Venta Registrada!</h4>
@@ -3258,39 +3262,49 @@ export default function POS() {
             </AnimatePresence>
 
             {/* Custom sliding notification toast */}
-            {notification && (
-                <div id="pos-toast" className={`fixed bottom-24 lg:bottom-6 right-6 z-50 flex items-center gap-3 px-5 py-3.5 rounded-2xl shadow-xl border text-xs font-bold transition-all duration-300 animate-in fade-in slide-in-from-bottom-5 ${
-                    notification.type === 'success' 
-                        ? 'bg-emerald-600 border-emerald-500 text-white shadow-emerald-500/10' 
-                        : notification.type === 'info'
-                            ? 'bg-slate-800 border-slate-700 text-white shadow-slate-900/20'
-                            : 'bg-rose-600 border-rose-500 text-white shadow-rose-500/10'
-                }`}>
-                    <span className="text-sm">{notification.type === 'success' ? '✓' : notification.type === 'info' ? 'ⓘ' : '⚠️'}</span>
-                    <span>{notification.message}</span>
-                </div>
-            )}
+            <AnimatePresence>
+                {notification && (
+                    <motion.div
+                        key={`${notification.type}-${notification.message}`}
+                        id="pos-toast"
+                        initial={{ opacity: 0, y: 16, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 10, scale: 0.96 }}
+                        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                        className={`fixed bottom-24 lg:bottom-6 right-4 sm:right-6 z-50 flex items-center gap-3 px-4 py-3 rounded-2xl shadow-xl border text-xs font-bold max-w-[calc(100vw-2rem)] sm:max-w-sm ${
+                            notification.type === 'success' 
+                                ? 'bg-emerald-600 border-emerald-500 text-white shadow-emerald-600/20' 
+                                : notification.type === 'info'
+                                    ? 'bg-slate-800 border-slate-700 text-white shadow-slate-900/25'
+                                    : 'bg-rose-600 border-rose-500 text-white shadow-rose-600/20'
+                        }`}
+                    >
+                        <span className="text-sm shrink-0">{notification.type === 'success' ? '✓' : notification.type === 'info' ? 'ⓘ' : '⚠️'}</span>
+                        <span className="leading-snug">{notification.message}</span>
+                    </motion.div>
+                )}
+            </AnimatePresence>
 
-            {/* Left Column (the main product catalog & controls) - Wrap in h-full flex flex-col to enable sticky header */}
-            <div className="flex-grow flex-1 flex flex-col h-full overflow-hidden">
+            {/* Left Column (the main product catalog & controls) — min-w-0 & min-h-0 prevent flex overflow */}
+            <div className="flex-grow flex-1 flex flex-col h-full min-w-0 min-h-0 overflow-hidden">
                 
-                {/* FIXED STICKY HEADER PANEL FOR MOBILE AND DESKTOP */}
-                <div className="px-3 pt-2.5 pb-2 sm:px-3.5 sm:pt-3.5 sm:pb-2.5 md:px-5 md:pt-4 bg-neutral-50/95 dark:bg-[#070a10]/95 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-850/30 flex flex-col gap-2 sm:gap-3 pos-landscape-header shrink-0 z-10 select-none">
+                {/* FIXED STICKY HEADER PANEL — optimized separately for Portrait (vertical) and Landscape (horizontal) */}
+                <div className="px-2.5 pt-2 pb-2 sm:px-4 sm:pt-3 sm:pb-2.5 md:px-5 md:pt-3.5 bg-neutral-50/95 dark:bg-[#070a10]/95 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-800/60 flex flex-col gap-2 sm:gap-2.5 pos-landscape-header shrink-0 z-10 select-none">
                     
-                    {/* Upper active ticket tabs matching Image 2 */}
-                    <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between shrink-0">
+                    {/* Row 1: Single-line Tabs + Quick Actions in BOTH Portrait and Landscape */}
+                    <div className="pos-landscape-tabs-row flex flex-row items-center justify-between gap-2 shrink-0 min-w-0">
                         {/* Active Tabs & Add Button */}
-                        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-1 md:pb-0 select-none flex-1">
+                        <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none select-none flex-1 min-w-0 py-0.5">
                             {tabs.map(tab => {
                                 const isActive = tab.id === activeTabId;
                                 return (
                                     <div
                                         key={tab.id}
                                         onClick={() => handleSwitchTab(tab.id)}
-                                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-all duration-200 whitespace-nowrap border ${
+                                        className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-all duration-150 whitespace-nowrap border shrink-0 ${
                                             isActive 
-                                                ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg shadow-indigo-600/10' 
-                                                : 'bg-white dark:bg-[#0c111e] border-slate-200/60 dark:border-slate-850 text-slate-500 dark:text-slate-400 hover:bg-slate-50'
+                                                ? 'bg-indigo-600 border-indigo-500 text-white shadow-md shadow-indigo-600/15' 
+                                                : 'bg-white dark:bg-[#0c111e] border-slate-200/70 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                                         }`}
                                     >
                                         <span>{tab.name}</span>
@@ -3305,7 +3319,7 @@ export default function POS() {
                             })}
                             <button
                                 onClick={handleAddTab}
-                                className="w-7 h-7 rounded-full bg-slate-105 hover:bg-slate-200 dark:bg-[#0c111e] dark:hover:bg-slate-850 border border-slate-200/50 dark:border-slate-850 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition"
+                                className="w-7 h-7 rounded-full bg-slate-100 hover:bg-slate-200 dark:bg-[#0c111e] dark:hover:bg-slate-800 border border-slate-200/70 dark:border-slate-800 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer transition active:scale-95"
                                 title="Nueva Pestaña de Carrito"
                             >
                                 <Plus size={12} />
@@ -3313,35 +3327,36 @@ export default function POS() {
                         </div>
                         
                         {/* Actions Row: Offline Status, Ver Última Venta & Live Exchange Rate */}
-                        <div className="flex items-center justify-between md:justify-end gap-2 shrink-0">
-                            {/* Intelligent Offline HUD (Only visible on large screens to avoid duplicate HUD on mobile top bar) */}
-                            <div className="hidden lg:block">
+                        <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0">
+                            <div className="hidden xl:block">
                                 <OfflineStatusHUD variant="compact" />
                             </div>
 
                             {/* Botón Ver Última Venta */}
                             <motion.button
                                 whileHover={{ scale: 1.02 }}
-                                whileTap={{ scale: 0.98 }}
+                                whileTap={{ scale: 0.97 }}
                                 onClick={handleViewLastSale}
-                                className="flex items-center gap-1 px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/20 rounded-xl text-[9.5px] font-black uppercase tracking-wider shadow-sm cursor-pointer transition shrink-0"
+                                className="flex items-center gap-1 px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/20 rounded-xl text-[9.5px] font-black uppercase tracking-wider shadow-2xs cursor-pointer transition shrink-0"
+                                title="Ver Última Venta"
                             >
-                                <History size={11} className="text-amber-500 animate-pulse" />
-                                <span>Ver Última Venta</span>
+                                <History size={11} className="text-amber-500 shrink-0" />
+                                <span className="hidden sm:inline">Última Venta</span>
+                                <span className="sm:hidden">Última</span>
                             </motion.button>
                             
-                            {/* Live exchange badge — hidden in Kiosk mode */}
+                            {/* Live exchange badge — hidden in Kiosk mode & tight mobile widths */}
                             {!kioskMode && !isKioskLocked && user?.permissions?.view_exchange_rate !== false && (
-                            <span className="text-[8.5px] font-black uppercase text-slate-400 bg-slate-105 dark:bg-black/15 border border-slate-200/50 dark:border-slate-800 px-2.5 py-1.5 rounded-xl tracking-wider select-none shrink-0">
-                                💵 CAMBIO: $1 = {(exchangeRate || 6.96).toFixed(2)} Bs.
+                            <span className="hidden md:inline-flex items-center text-[9px] font-mono font-black uppercase text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-black/20 border border-slate-200/60 dark:border-slate-800 px-2.5 py-1.5 rounded-xl tracking-wider select-none shrink-0">
+                                $1 = {(exchangeRate || 6.96).toFixed(2)} Bs
                             </span>
                             )}
                         </div>
                     </div>
 
-                    {/* Search & Categories bar */}
-                    <div className="flex flex-col 2xl:flex-row gap-2.5 2xl:gap-4 items-stretch 2xl:items-center justify-between bg-white dark:bg-[#0c111e] p-2.5 lg:p-3 rounded-2xl lg:rounded-3xl border border-slate-200/60 dark:border-slate-850 select-none shrink-0 shadow-xs">
-                        <div className="flex gap-2 w-full 2xl:w-5/12 items-center shrink-0 min-w-0">
+                    {/* Row 2 & 3: Search + Categories & Density Switcher (clean 2-row in portrait, sleek unified bar on wide horizontal) */}
+                    <div className="pos-landscape-search-box flex flex-col xl:flex-row gap-2 xl:gap-3 items-stretch xl:items-center justify-between bg-white dark:bg-[#0c111e] p-2 sm:p-2.5 rounded-2xl border border-slate-200/70 dark:border-slate-800/80 select-none shrink-0 shadow-xs">
+                        <div className="flex gap-1.5 sm:gap-2 w-full xl:w-[44%] items-center shrink-0 min-w-0">
                             <div className="flex-1 min-w-0">
                                 <POSSearchInput 
                                     initialValue={search} 
@@ -3364,7 +3379,7 @@ export default function POS() {
                             <button 
                                 type="button"
                                 onClick={() => setIsScannerOpen(true)}
-                                className="px-3.5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl sm:rounded-2xl flex items-center gap-1.5 font-bold text-xs transition duration-200 hover:scale-[1.01] active:scale-95 whitespace-nowrap cursor-pointer shadow-md shadow-blue-500/10 h-10 shrink-0"
+                                className="px-2.5 sm:px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl sm:rounded-2xl flex items-center gap-1.5 font-bold text-xs transition duration-150 active:scale-95 whitespace-nowrap cursor-pointer shadow-sm shadow-blue-500/15 h-9 sm:h-10 shrink-0"
                                 title="Escanear Código de Barras"
                             >
                                 <Camera size={15} />
@@ -3374,37 +3389,38 @@ export default function POS() {
                                 <button
                                     type="button"
                                     onClick={toggleFullscreen}
-                                    className="px-3 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl sm:rounded-2xl flex items-center gap-1.5 font-bold text-xs transition duration-200 hover:scale-[1.01] active:scale-95 whitespace-nowrap cursor-pointer shadow-sm h-10 shrink-0"
+                                    className="px-2.5 sm:px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl sm:rounded-2xl flex items-center gap-1.5 font-bold text-xs transition duration-150 active:scale-95 whitespace-nowrap cursor-pointer shadow-2xs h-9 sm:h-10 shrink-0"
                                     title={isFullscreen ? "Salir de Pantalla Completa" : "Activar Pantalla Completa Kiosco"}
                                 >
                                     {isFullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
-                                    <span className="hidden sm:inline font-bold">{isFullscreen ? "Ventana" : "Kiosco"}</span>
+                                    <span className="hidden md:inline font-bold">{isFullscreen ? "Ventana" : "Kiosco"}</span>
                                 </button>
                             )}
                         </div>
                         
-                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full 2xl:w-7/12 justify-between 2xl:justify-end min-w-0">
-                            {/* Category selectors with active active oceanic blue styles */}
-                            <div className="flex gap-1 overflow-x-auto w-full sm:w-auto pb-0.5 scrollbar-none select-none min-w-0 flex-1 sm:flex-initial">
+                        {/* Single-row Categories + Density Toggle in BOTH Portrait & Landscape (never wraps to a 4th row) */}
+                        <div className="flex flex-row items-center gap-1.5 sm:gap-2 w-full xl:w-[56%] justify-between xl:justify-end min-w-0">
+                            {/* Category selectors with smooth horizontal scroll */}
+                            <div className="flex gap-1 overflow-x-auto pb-0.5 scrollbar-none select-none min-w-0 flex-1">
                                 {categories.map(cat => (
                                     <motion.button
                                         whileHover={{ scale: 1.02 }}
-                                        whileTap={{ scale: 0.98 }}
+                                        whileTap={{ scale: 0.97 }}
                                         key={cat}
                                         onClick={() => { triggerVibrate(15); setSelectedCategory(cat); }}
-                                        className={`px-2.5 py-1 rounded-xl text-[10px] font-black whitespace-nowrap relative transition-colors duration-200 cursor-pointer shrink-0 ${
+                                        className={`px-2.5 py-1.5 rounded-xl text-[10px] font-black whitespace-nowrap relative transition-colors duration-150 cursor-pointer shrink-0 ${
                                             selectedCategory === cat 
-                                                ? 'text-white shadow-md font-extrabold' 
+                                                ? 'text-white shadow-sm font-extrabold' 
                                                 : cat === '★ Favoritos'
                                                     ? 'bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 font-black'
-                                                    : 'bg-slate-55 dark:bg-[#070b13] border border-slate-100 dark:border-slate-850/60 text-slate-500 dark:text-slate-400 hover:bg-slate-100/80'
+                                                    : 'bg-slate-100/80 dark:bg-[#070b13] border border-slate-200/50 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800/80'
                                         }`}
                                     >
                                         {selectedCategory === cat && (
                                             <motion.div
                                                 layoutId="pos-active-cat-bg"
                                                 className="absolute inset-0 bg-gradient-to-r from-blue-600 to-cyan-500 -z-10 rounded-xl"
-                                                transition={{ type: "spring", stiffness: 380, damping: 28 }}
+                                                transition={{ type: "spring", stiffness: 400, damping: 30 }}
                                             />
                                         )}
                                         <span className="relative z-10">{cat}</span>
@@ -3412,55 +3428,76 @@ export default function POS() {
                                 ))}
                             </div>
 
-                            {/* Density & Layout mode toggle for displaying more products */}
-                            <div className="flex items-center gap-0.5 bg-slate-50 dark:bg-[#070b13] p-0.5 rounded-xl border border-slate-250/20 dark:border-slate-850/60 shrink-0 justify-around sm:justify-start">
+                            {/* Density & Layout mode toggle: compact icons on narrow portrait, icon+text on sm+ / landscape */}
+                            <div className="flex items-center gap-0.5 bg-slate-100/90 dark:bg-[#070b13] p-0.5 rounded-xl border border-slate-200/70 dark:border-slate-800/80 shrink-0">
                                 <button
                                     type="button"
                                     onClick={() => handleLayoutModeChange('grid')}
-                                    className={`px-2 py-1 rounded-lg transition duration-150 cursor-pointer flex items-center gap-1 text-[9px] font-bold ${
+                                    className={`relative px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg transition-colors duration-150 cursor-pointer flex items-center gap-1 text-[9.5px] font-bold ${
                                         viewLayoutMode === 'grid' 
-                                            ? 'bg-blue-600 text-white shadow-sm' 
-                                            : 'text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400'
+                                            ? 'text-white' 
+                                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                         }`}
                                     title="Grilla Estándar"
                                 >
-                                    <LayoutGrid size={11} />
-                                    <span>Estándar</span>
+                                    {viewLayoutMode === 'grid' && (
+                                        <motion.div
+                                            layoutId="pos-layout-mode-pill"
+                                            className="absolute inset-0 bg-blue-600 rounded-lg shadow-xs"
+                                            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                                        />
+                                    )}
+                                    <LayoutGrid size={12} className="relative z-10" />
+                                    <span className="relative z-10 hidden sm:inline">Estándar</span>
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => handleLayoutModeChange('compact-grid')}
-                                    className={`px-2 py-1 rounded-lg transition duration-150 cursor-pointer flex items-center gap-1 text-[9px] font-bold ${
+                                    className={`relative px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg transition-colors duration-150 cursor-pointer flex items-center gap-1 text-[9.5px] font-bold ${
                                         viewLayoutMode === 'compact-grid' 
-                                            ? 'bg-blue-600 text-white shadow-sm' 
-                                            : 'text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400'
+                                            ? 'text-white' 
+                                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                         }`}
                                     title="Grilla Compacta (Ver más)"
                                 >
-                                    <Grid size={11} />
-                                    <span>Compacto</span>
+                                    {viewLayoutMode === 'compact-grid' && (
+                                        <motion.div
+                                            layoutId="pos-layout-mode-pill"
+                                            className="absolute inset-0 bg-blue-600 rounded-lg shadow-xs"
+                                            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                                        />
+                                    )}
+                                    <Grid size={12} className="relative z-10" />
+                                    <span className="relative z-10 hidden sm:inline">Compacto</span>
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => handleLayoutModeChange('list')}
-                                    className={`px-2 py-1 rounded-lg transition duration-150 cursor-pointer flex items-center gap-1 text-[9px] font-bold ${
+                                    className={`relative px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg transition-colors duration-150 cursor-pointer flex items-center gap-1 text-[9.5px] font-bold ${
                                         viewLayoutMode === 'list' 
-                                            ? 'bg-indigo-600 text-white shadow-sm' 
-                                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300'
+                                            ? 'text-white' 
+                                            : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                                         }`}
                                     title="Lista de Alta Densidad (Máximo productos)"
                                 >
-                                    <List size={11} />
-                                    <span>Lista</span>
+                                    {viewLayoutMode === 'list' && (
+                                        <motion.div
+                                            layoutId="pos-layout-mode-pill"
+                                            className="absolute inset-0 bg-indigo-600 rounded-lg shadow-xs"
+                                            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                                        />
+                                    )}
+                                    <List size={12} className="relative z-10" />
+                                    <span className="relative z-10 hidden sm:inline">Lista</span>
                                 </button>
                             </div>
                         </div>
                     </div>
                 </div>
 
-                {/* SCROLLABLE PRODUCT LIST */}
+                {/* SCROLLABLE PRODUCT LIST — true min-h-0 & orientation-aware bottom padding */}
                 <div 
-                    className="flex-1 p-3 sm:p-4 md:p-6 overflow-y-auto flex flex-col gap-4 pb-32 md:pb-20 lg:pb-6 touch-momentum"
+                    className="flex-1 min-h-0 p-2.5 sm:p-4 md:p-5 overflow-y-auto overscroll-contain flex flex-col gap-3.5 pb-24 lg:pb-6 pos-landscape-catalog-pb touch-momentum"
                     style={catalogScroll.style}
                     {...catalogScroll.touchHandlers}
                 >
@@ -3469,15 +3506,15 @@ export default function POS() {
                     <motion.div 
                         initial={{ opacity: 0, scale: 0.95 }}
                         animate={{ opacity: 1, scale: 1 }}
-                        className="flex flex-col items-center justify-center py-16 px-4 bg-white/40 dark:bg-[#0c111e]/40 backdrop-blur-md rounded-3xl border border-slate-150 dark:border-slate-850 text-center max-w-md mx-auto my-8 shadow-sm"
+                        className="flex flex-col items-center justify-center py-12 px-4 bg-white/60 dark:bg-[#0c111e]/50 backdrop-blur-md rounded-3xl border border-slate-200/70 dark:border-slate-800 text-center max-w-md mx-auto my-6 shadow-sm"
                     >
-                        <div className="w-14 h-14 rounded-full bg-slate-50 dark:bg-[#0c111e] flex items-center justify-center text-slate-450 dark:text-slate-500 mb-4 border border-slate-200/55 dark:border-slate-850">
-                            <Search size={22} className="animate-pulse" />
+                        <div className="w-12 h-12 rounded-2xl bg-slate-50 dark:bg-[#0c111e] flex items-center justify-center text-slate-400 dark:text-slate-500 mb-3 border border-slate-200/70 dark:border-slate-800">
+                            <Search size={20} />
                         </div>
                         <h3 className="font-extrabold text-xs text-slate-800 dark:text-slate-200 uppercase tracking-wider">
                             Sin Resultados
                         </h3>
-                        <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-2 max-w-xs leading-relaxed font-semibold">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 max-w-xs leading-relaxed font-semibold">
                             No se encontraron artículos que coincidan con <span className="font-extrabold text-indigo-600 dark:text-indigo-400 font-mono">"{search || selectedCategory}"</span>.
                         </p>
                         <button
@@ -3490,27 +3527,25 @@ export default function POS() {
                                 const el = document.getElementById('search-input') as HTMLInputElement;
                                 if (el) el.value = "";
                             }}
-                            className="mt-5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[9px] font-black uppercase tracking-wider transition-colors shadow-lg shadow-indigo-500/10 cursor-pointer hover:scale-[1.02] active:scale-[0.98]"
+                            className="mt-4 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[9.5px] font-black uppercase tracking-wider transition-colors shadow-md shadow-indigo-500/15 cursor-pointer hover:scale-[1.02] active:scale-[0.98]"
                         >
                             Restablecer Filtros
                         </button>
                     </motion.div>
                 )}
 
-                {/* Master product catalog grid with adaptive layout density */}
-                <motion.div 
-                    layout="position"
+                {/* Master product catalog grid — 2 columns on Portrait mobile, smooth auto-fill on Landscape/Desktop */}
+                <div 
                     className={
                         filtered.length === 0
                             ? "hidden"
                             : viewLayoutMode === 'grid' 
-                            ? "grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3 sm:gap-4 auto-rows-fr" 
+                            ? "grid grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(185px,1fr))] gap-2.5 sm:gap-3.5 auto-rows-fr" 
                             : viewLayoutMode === 'compact-grid'
-                            ? "grid grid-cols-[repeat(auto-fill,minmax(145px,1fr))] gap-2 sm:gap-2.5 auto-rows-fr"
+                            ? "grid grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(145px,1fr))] gap-2 sm:gap-2.5 auto-rows-fr"
                             : "flex flex-col gap-1.5"
                     }
                 >
-                    <AnimatePresence >
                         {visibleProducts.map(p => {
                             const hideExactStock = !canViewExactStock || Boolean(p.stock_hidden);
                             const isInStock = p.in_stock !== undefined ? Boolean(p.in_stock) : Number(p.stock || 0) > 0;
@@ -3520,18 +3555,15 @@ export default function POS() {
 
                             if (viewLayoutMode === 'list') {
                                 return (
-                                    <motion.div 
-                                        layout
-                                        initial={{ opacity: 0, y: 5 }}
-                                        animate={{ opacity: 1, y: 0 }}
-                                        exit={{ opacity: 0, y: 5 }}
-                                        whileHover={{ scale: 1.008, x: 2, boxShadow: "0 4px 12px rgba(0,0,0,0.02)" }}
-                                        whileTap={{ scale: 0.99 }}
-                                        transition={{ type: "spring", stiffness: 400, damping: 28 }}
+                                    <div 
                                         id={`product-row-${p.id}`}
                                         key={p.id}
                                         onClick={() => addToCart(p, 1)}
-                                        className={`group bg-white dark:bg-[#0c111e] border border-slate-150 dark:border-slate-850 p-2 rounded-2xl flex flex-row items-center justify-between gap-3 cursor-pointer select-none min-h-[52px]`}
+                                        className={`group gtr-row-interactive bg-white dark:bg-[#0c111e] border p-2 rounded-2xl flex flex-row items-center justify-between gap-3 cursor-pointer select-none min-h-[52px] ${
+                                            qtyInCart > 0
+                                                ? 'border-indigo-500/70 ring-1 ring-indigo-500/20 shadow-xs'
+                                                : 'border-slate-200/70 dark:border-slate-800/80 hover:border-slate-300 dark:hover:border-slate-700'
+                                        }`}
                                     >
                                         {/* Row Left: ID + Indicator + Favorite + Thumbnail + Name/Sku */}
                                         <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -3548,7 +3580,7 @@ export default function POS() {
                                                 >
                                                     <Star size={12} className={favorites.includes(p.id) ? "fill-amber-400 text-amber-500" : ""} />
                                                 </button>
-                                                <span className={`w-2 h-2 rounded-full ${qtyInCart > 0 ? "bg-indigo-600 animate-pulse" : "bg-neutral-200 dark:bg-neutral-800"}`}></span>
+                                                <span className={`w-2 h-2 rounded-full transition-colors ${qtyInCart > 0 ? "bg-indigo-600" : "bg-neutral-200 dark:bg-neutral-800"}`}></span>
                                                 <span className="text-[9px] font-mono font-bold text-slate-450">#{p.id}</span>
                                             </div>
                                             
@@ -3641,27 +3673,20 @@ export default function POS() {
                                                 </button>
                                             </div>
                                         </div>
-                                    </motion.div>
+                                    </div>
                                 );
                             }
 
                             if (viewLayoutMode === 'compact-grid') {
                                 return (
-                                    <motion.div 
-                                        layout
-                                        initial={{ opacity: 0, scale: 0.95 }}
-                                        animate={{ opacity: 1, scale: 1 }}
-                                        exit={{ opacity: 0, scale: 0.95 }}
-                                        whileHover={{ y: -2, boxShadow: "0 8px 20px -4px rgba(0,0,0,0.06)" }}
-                                        whileTap={{ scale: 0.97 }}
-                                        transition={{ type: "spring", stiffness: 400, damping: 28 }}
+                                    <div 
                                         id={`product-card-compact-${p.id}`}
                                         key={p.id}
                                         onClick={() => addToCart(p, 1)}
-                                        className={`group bg-white dark:bg-[#0c111e] rounded-2xl p-2.5 border transition-all duration-150 flex flex-col justify-between cursor-pointer select-none h-full ${
+                                        className={`group gtr-card-interactive bg-white dark:bg-[#0c111e] rounded-2xl p-2.5 border flex flex-col justify-between cursor-pointer select-none h-full ${
                                             qtyInCart > 0 
                                                 ? 'border-indigo-500/70 shadow-xs ring-1 ring-indigo-500/20' 
-                                                : 'border-slate-200/70 dark:border-slate-850 hover:border-slate-300 dark:hover:border-slate-750 shadow-2xs'
+                                                : 'border-slate-200/70 dark:border-slate-800/80 hover:border-slate-300 dark:hover:border-slate-700 shadow-2xs'
                                         }`}
                                     >
                                         <div>
@@ -3680,7 +3705,7 @@ export default function POS() {
                                                     >
                                                         <Star size={10} className={favorites.includes(p.id) ? "fill-amber-400 text-amber-500" : ""} />
                                                     </button>
-                                                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${qtyInCart > 0 ? "bg-indigo-600 animate-pulse" : "bg-neutral-300 dark:bg-neutral-700"}`}></span>
+                                                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 transition-colors ${qtyInCart > 0 ? "bg-indigo-600" : "bg-neutral-300 dark:bg-neutral-700"}`}></span>
                                                     <span className="font-bold text-slate-400 font-mono truncate">#{p.id}</span>
                                                 </div>
                                                 {qtyInCart > 0 ? (
@@ -3778,27 +3803,20 @@ export default function POS() {
                                                 )}
                                             </div>
                                         </div>
-                                    </motion.div>
+                                    </div>
                                 );
                             }
 
                             // Otherwise, render full standard detailed grid card
                             return (
-                                <motion.div 
-                                    layout
-                                    initial={{ opacity: 0, scale: 0.95 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    exit={{ opacity: 0, scale: 0.95 }}
-                                    whileHover={{ y: -2, boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.06), 0 8px 10px -6px rgba(0, 0, 0, 0.04)" }}
-                                    whileTap={{ scale: 0.98 }}
-                                    transition={{ type: "spring", stiffness: 400, damping: 28 }}
+                                <div 
                                     id={`product-card-${p.id}`}
                                     key={p.id}
                                     onClick={() => addToCart(p, 1)}
-                                    className={`group bg-white dark:bg-[#0c111e] rounded-2xl p-3 sm:p-3.5 border transition-all duration-200 flex flex-col justify-between cursor-pointer select-none h-full ${
+                                    className={`group gtr-card-interactive bg-white dark:bg-[#0c111e] rounded-2xl p-3 sm:p-3.5 border flex flex-col justify-between cursor-pointer select-none h-full ${
                                         qtyInCart > 0 
                                             ? 'border-indigo-500/70 shadow-sm ring-1 ring-indigo-500/20' 
-                                            : 'border-slate-200/80 dark:border-slate-850 hover:border-slate-300 dark:hover:border-slate-700 shadow-xs'
+                                            : 'border-slate-200/80 dark:border-slate-800/80 hover:border-slate-300 dark:hover:border-slate-700 shadow-xs'
                                     }`}
                                 >
                                     <div>
@@ -3934,11 +3952,10 @@ export default function POS() {
                                             )}
                                         </div>
                                     </div>
-                                </motion.div>
+                                </div>
                             );
                         })}
-                    </AnimatePresence>
-                </motion.div>
+                </div>
 
                 {filtered.length > visibleCatalogLimit && (
                     <div className="mt-6 mb-4 flex flex-col sm:flex-row items-center justify-center gap-2">
@@ -3985,27 +4002,30 @@ export default function POS() {
         </div>
 
             {/* Desktop & Landscape persistent Sidebar checkouts pane */}
-            <div className="hidden lg:flex pos-landscape-sidebar w-[330px] xl:w-[370px] 2xl:w-[410px] bg-white dark:bg-[#0a0f1b] border-l border-slate-200/60 dark:border-slate-850 flex-col shrink-0">
+            <div className="hidden lg:flex pos-landscape-sidebar h-full min-h-0 overflow-hidden w-[320px] xl:w-[370px] 2xl:w-[405px] bg-white dark:bg-[#0a0f1b] border-l border-slate-200/70 dark:border-slate-800/80 flex-col shrink-0">
                 {renderCartPane(false)}
             </div>
 
-            {/* Sticky Mobile Bottom Bar */}
-            <div className={`lg:hidden pos-landscape-hide-bar fixed left-0 right-0 z-40 bg-white/95 dark:bg-[#0a0f1b]/95 backdrop-blur-md border-t border-slate-200/60 dark:border-slate-800 p-2.5 sm:p-3.5 flex items-center justify-between shadow-2xl px-4 sm:px-5 animate-in fade-in slide-in-from-bottom-6 ${isKioskLocked ? "bottom-16" : "bottom-14 md:bottom-0 landscape-bottom-0"}`}>
+            {/* Sticky Portrait Bottom Cart Bar — anchored inside POS container so it never overlaps tablet sidebar or bottom nav */}
+            <div className="lg:hidden pos-landscape-hide-bar absolute bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-[#0a0f1b]/95 backdrop-blur-md border-t border-slate-200/70 dark:border-slate-800 py-2.5 px-3.5 sm:px-5 flex items-center justify-between shadow-2xl animate-in fade-in slide-in-from-bottom-6">
                 <div 
                     onClick={() => setIsMobileCartOpen(true)}
                     className="flex items-center gap-3 cursor-pointer"
                 >
-                    <div className="relative w-10.5 h-10.5 rounded-2xl bg-indigo-550/10 dark:bg-indigo-400/10 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-505/10">
+                    <div className="relative w-10 h-10 rounded-2xl bg-indigo-500/10 dark:bg-indigo-400/10 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-500/15">
                         <ShoppingBag size={16} />
                         {cart.length > 0 && (
-                            <span className="absolute -top-1.5 -right-1.5 bg-indigo-600 text-white font-mono font-black text-[9px] rounded-full w-5.5 h-5.5 flex items-center justify-center border-2 border-white dark:border-[#0a0f1b] shadow-sm animate-scale">
+                            <span
+                                key={cart.reduce((s, i) => s + i.cartQuantity, 0)}
+                                className="absolute -top-1.5 -right-1.5 bg-indigo-600 text-white font-mono font-black text-[9px] rounded-full w-5.5 h-5.5 flex items-center justify-center border-2 border-white dark:border-[#0a0f1b] shadow-sm gtr-qty-pop"
+                            >
                                 {cart.reduce((s, i) => s + i.cartQuantity, 0)}
                             </span>
                         )}
                     </div>
                     <div className="flex flex-col">
                         <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest leading-none">Mi Carrito</span>
-                        <span className="text-sm font-black font-mono text-slate-800 dark:text-indigo-400 mt-1.5">
+                        <span className="text-sm font-black font-mono text-slate-800 dark:text-indigo-400 mt-1">
                             Bs. {total.toFixed(2)}
                         </span>
                     </div>
@@ -4015,7 +4035,7 @@ export default function POS() {
                     {cart.length > 0 ? (
                         <button
                             onClick={() => setIsMobileCartOpen(true)}
-                            className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl px-[18px] py-2.5 font-extrabold text-xs flex items-center gap-1.5 transition active:scale-95 shadow-lg shadow-indigo-600/10 cursor-pointer"
+                            className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl px-4 py-2.5 font-extrabold text-xs flex items-center gap-1.5 transition active:scale-95 shadow-lg shadow-indigo-600/15 cursor-pointer"
                         >
                             <span>Detalles / Cobrar</span>
                             <ChevronRight size={13} />
@@ -4023,7 +4043,7 @@ export default function POS() {
                     ) : (
                         <button
                             disabled
-                            className="bg-slate-100 dark:bg-slate-850 text-slate-400 dark:text-slate-500 rounded-2xl px-[18px] py-2.5 font-extrabold text-xs cursor-not-allowed"
+                            className="bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 rounded-2xl px-4 py-2.5 font-extrabold text-xs cursor-not-allowed"
                         >
                             Carrito vacío
                         </button>
@@ -4034,26 +4054,26 @@ export default function POS() {
             {/* Mobile Bottom Sheet Slide-up Drawer Modal */}
             <AnimatePresence>
                 {isMobileCartOpen && (
-                    <div className="lg:hidden fixed inset-0 z-[60] flex items-end justify-center">
+                    <div key="mobile-cart-sheet" className="lg:hidden fixed inset-0 z-[60] flex items-end justify-center">
                         {/* Smooth sliding backdrop shadow */}
                         <motion.div 
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
-                            transition={{ duration: 0.2 }}
+                            transition={{ duration: 0.18 }}
                             className="fixed inset-0 bg-black/60 backdrop-blur-sm" 
                             onClick={() => setIsMobileCartOpen(false)}
                         />
-                        {/* Bottom drawer container */}
+                        {/* Bottom drawer container — uses dvh & safe-area-bottom */}
                         <motion.div 
                             initial={{ y: "100%" }}
                             animate={{ y: 0 }}
                             exit={{ y: "100%" }}
-                            transition={{ type: "spring", stiffness: 350, damping: 30 }}
-                            className="relative bg-white dark:bg-[#0c111e] w-full rounded-t-[32px] overflow-hidden shadow-2xl h-[85vh] flex flex-col z-[60] border-t border-slate-100 dark:border-slate-800"
+                            transition={{ type: "spring", stiffness: 380, damping: 32 }}
+                            className="relative bg-white dark:bg-[#0c111e] w-full rounded-t-[28px] overflow-hidden shadow-2xl h-[88dvh] max-h-[92dvh] flex flex-col z-[60] border-t border-slate-200/80 dark:border-slate-800 safe-area-bottom"
                         >
                             {/* Drag Handle element */}
-                            <div className="w-12 h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full mx-auto my-3 shrink-0 cursor-pointer" onClick={() => setIsMobileCartOpen(false)} />
+                            <div className="w-12 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full mx-auto my-2.5 shrink-0 cursor-pointer" onClick={() => setIsMobileCartOpen(false)} />
                             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
                                 {renderCartPane(true)}
                             </div>
@@ -4065,12 +4085,12 @@ export default function POS() {
             {/* Lateral Drawer showing large HD product image and specifications */}
             <AnimatePresence>
                 {sideDetailProduct && (
-                    <div className="fixed inset-0 z-[60] flex justify-end">
+                    <div key="side-detail-drawer" className="fixed inset-0 z-[60] flex justify-end">
                         <motion.div 
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
-                            transition={{ duration: 0.2 }}
+                            transition={{ duration: 0.18 }}
                             className="fixed inset-0 bg-black/60 backdrop-blur-sm cursor-pointer" 
                             onClick={() => setSideDetailProduct(null)}
                         />
@@ -4635,7 +4655,7 @@ export default function POS() {
                             {/* Modal Header */}
                             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800/60 shrink-0">
                                 <div className="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400">
-                                    <ShoppingCart size={14} className="animate-pulse text-indigo-500" />
+                                    <ShoppingCart size={14} className="text-indigo-500" />
                                     <h3 className="font-extrabold text-[11px] uppercase tracking-wider text-slate-800 dark:text-white">Panel de Facturación & Pago Rápido</h3>
                                 </div>
                                 <button 
@@ -4650,11 +4670,11 @@ export default function POS() {
                                 </button>
                             </div>
 
-                            {/* Modal Body: 12-Column Responsive Layout tailored for Cash Register */}
-                            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pr-1">
+                            {/* Modal Body: 12-Column Responsive Layout — 1-col in Portrait, 2-col side-by-side from md+ / Landscape */}
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 sm:gap-5 pr-1">
                                 
                                 {/* LEFT WORKSPACE (Col Span 7): THE HERO - CAJA REGISTRADORA / MEDIO ACTIVO */}
-                                <div className="lg:col-span-7 flex flex-col gap-3">
+                                <div className="md:col-span-7 min-w-0 flex flex-col gap-3">
                                     {paymentMethod === 'Efectivo' && (
                                         <div className="p-3 bg-slate-50 dark:bg-black/10 border border-slate-200/65 dark:border-slate-800/40 rounded-xl flex flex-col gap-2 shadow-xs animate-in fade-in duration-200">
                                             
@@ -5060,7 +5080,7 @@ export default function POS() {
                                 </div>
 
                                 {/* RIGHT WORKSPACE (Col Span 5): BILL SUMMARY, OTRO METODO & EXECUTE */}
-                                <div className="lg:col-span-5 flex flex-col gap-3">
+                                <div className="md:col-span-5 min-w-0 flex flex-col gap-3">
                                     
                                     {/* Core Total Box Display */}
                                     <div className="p-3 bg-slate-50 dark:bg-black/10 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col gap-2 shadow-xs">

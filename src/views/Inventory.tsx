@@ -120,7 +120,7 @@ const InventorySearchInput = React.memo(({
     };
 
     return (
-        <div ref={containerRef} className="relative w-full md:w-80 lg:w-96 flex-1 min-w-[240px] shrink-0">
+        <div ref={containerRef} className="relative w-full xl:w-96 shrink-0 min-w-0">
             <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-slate-400 pointer-events-none z-10">
                 {isSearching ? (
                     <Loader2 size={16} className="animate-spin text-blue-500" />
@@ -155,10 +155,10 @@ const InventorySearchInput = React.memo(({
 
             {/* Suggestions Floating Dropdown */}
             {showSuggestions && localVal.trim().length > 0 && suggestions.length > 0 && (
-                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white dark:bg-[#0e1424] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden max-h-80 overflow-y-auto">
-                    <div className="px-3 py-1.5 bg-slate-100/80 dark:bg-slate-850/80 border-b border-slate-200/50 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">
+                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white dark:bg-[#0e1424] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl z-50 overflow-hidden max-h-[min(19rem,46dvh)] overflow-y-auto overscroll-contain touch-momentum">
+                    <div className="sticky top-0 z-10 px-3 py-1.5 bg-slate-100/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 font-bold uppercase tracking-wider">
                         <span>Sugerencias ({Math.min(suggestions.length, 8)})</span>
-                        <span className="text-[9px] lowercase text-slate-400 font-normal">Click o Enter para seleccionar</span>
+                        <span className="text-[9px] lowercase text-slate-400 font-normal hidden sm:inline">Click o Enter para seleccionar</span>
                     </div>
                     {suggestions.slice(0, 8).map((prod, idx) => {
                         const priceBs = (prod.price_unit * (exchangeRate || 6.96)).toFixed(2);
@@ -1952,7 +1952,7 @@ export default function Inventory() {
 
     return (
         <div 
-            className="p-5 md:p-6 overflow-y-auto h-full flex flex-col gap-5 select-none bg-[#f8fafc]/40 dark:bg-[#070a10] touch-momentum"
+            className="p-3.5 sm:p-5 md:p-6 pb-6 overflow-y-auto overscroll-contain h-full flex flex-col gap-4 sm:gap-5 select-none bg-[#f8fafc]/40 dark:bg-[#070a10] touch-momentum"
             style={elasticScroll.style}
             {...elasticScroll.touchHandlers}
         >
@@ -2023,9 +2023,9 @@ export default function Inventory() {
                             {view === 'productos' ? 'Catálogo de Productos' : 'Control de Almacén e Inventario'}
                         </h1>
                     </div>
-                    <p className="text-[11px] text-slate-404 mt-1.5 font-semibold">
+                    <p className="text-[11px] text-slate-400 mt-1.5 font-semibold">
                         {view === 'productos' 
-                            ? 'Gestiona la lista oficial de productos, SKUs, imágenes, categorías, costos and precios de venta.'
+                            ? 'Gestiona la lista oficial de productos, SKUs, imágenes, categorías, costos y precios de venta.'
                             : 'Monitorea las existencias en tiempo real, registra entradas o salidas de stock y realiza conteos físicos.'}
                     </p>
                 </div>
@@ -2103,7 +2103,7 @@ export default function Inventory() {
                                     }}
                                     className="py-2.5 px-4.5 bg-indigo-600 hover:bg-indigo-500 hover:scale-[1.01] active:scale-95 text-white font-extrabold text-xs rounded-2xl shadow-md shadow-indigo-550/10 border border-indigo-550 transition-all cursor-pointer flex items-center gap-1.5"
                                 >
-                                    <ArrowUpRight size={14} className={inventoryLock?.isLocked ? "text-amber-300" : "animate-pulse"} />
+                                    <ArrowUpRight size={14} className={inventoryLock?.isLocked ? "text-amber-300" : ""} />
                                     <span>Entrada de Stock (Rápido)</span>
                                     {inventoryLock?.isLocked && (
                                         <span className="px-1.5 py-0.2 bg-amber-500/20 text-amber-200 border border-amber-400/40 rounded text-[8.5px] font-black uppercase">
@@ -2360,7 +2360,7 @@ export default function Inventory() {
             )}
 
             {/* Main Warehouse Filters portion */}
-            <div className="bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-200/60 dark:border-slate-850/40 flex flex-col md:flex-row shadow-sm gap-4 items-center justify-between">
+            <div className="bg-white dark:bg-[#0c111e] p-4 sm:p-5 rounded-3xl border border-slate-200/60 dark:border-slate-850/40 flex flex-col xl:flex-row shadow-sm gap-3.5 sm:gap-4 items-stretch xl:items-start justify-between shrink-0">
                 
                 {/* Search Bar */}
                 <InventorySearchInput 
@@ -2380,7 +2380,7 @@ export default function Inventory() {
                 />
 
                 {/* Categories & Stock Availability Filters (M06) */}
-                <div className="flex flex-col gap-2 w-full select-none">
+                <div className="flex flex-col gap-2 w-full min-w-0 flex-1 select-none">
                     <div className="flex gap-1.5 overflow-x-auto w-full pb-0.5 max-w-full scrollbar-none items-center">
                         <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#64748b] dark:text-slate-500 mr-2 shrink-0 hidden lg:inline">
                             Departamentos:
@@ -3471,14 +3471,14 @@ export default function Inventory() {
                 </div>
             )}
 
-            {/* Mobile View: Product Cards (block md:hidden) */}
-            <div className="block md:hidden space-y-4 flex-1">
+            {/* Mobile View: Product Cards (grid 1-col portrait, 2-col wide portrait / small landscape) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:hidden gap-3 shrink-0 pb-4">
                 {products.length === 0 ? (
-                    <div className="bg-white dark:bg-[#0c111e] rounded-3xl p-8 border border-slate-200/60 dark:border-slate-850/40 text-center text-slate-400">
+                    <div className="col-span-full bg-white dark:bg-[#0c111e] rounded-3xl p-8 border border-slate-200/60 dark:border-slate-850/40 text-center text-slate-400">
                         No hay productos registrados en el inventario. Haz clic en "Agregar Producto" para insertar uno.
                     </div>
                 ) : finalFilteredProducts.length === 0 ? (
-                    <div className="bg-white dark:bg-[#0c111e] rounded-3xl p-8 border border-slate-200/60 dark:border-slate-850/40 text-center text-slate-400">
+                    <div className="col-span-full bg-white dark:bg-[#0c111e] rounded-3xl p-8 border border-slate-200/60 dark:border-slate-850/40 text-center text-slate-400">
                         🚫 Ningún artículo coincide con los filtros aplicados. Intenta con otra búsqueda o selecciona "Todos".
                     </div>
                 ) : (
@@ -3645,11 +3645,11 @@ export default function Inventory() {
             </div>
 
             {/* Desktop View: Products Table (hidden md:flex) */}
-            <div className="bg-white dark:bg-[#0c111e] rounded-3xl shadow-sm border border-slate-200/60 dark:border-slate-850/40 overflow-hidden flex-1 flex-col hidden md:flex">
-                <div className="overflow-x-auto w-full flex-1">
+            <div className="bg-white dark:bg-[#0c111e] rounded-3xl shadow-sm border border-slate-200/60 dark:border-slate-850/40 overflow-hidden shrink-0 flex-col hidden md:flex">
+                <div className="overflow-x-auto w-full">
                     <table className="w-full text-left border-collapse">
-                        <thead>
-                            <tr className="bg-slate-50/50 dark:bg-slate-950/40 border-b border-slate-150 dark:border-slate-850/60 text-[9px] font-bold text-slate-400 uppercase tracking-widest">
+                        <thead className="sticky top-0 z-10 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-md">
+                            <tr className="border-b border-slate-150 dark:border-slate-850/60 text-[9px] font-bold text-slate-400 uppercase tracking-widest">
                                 <th className="p-4 pl-6 w-20">
                                     <input
                                         type="checkbox"

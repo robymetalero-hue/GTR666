@@ -1,7 +1,7 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;900&family=JetBrains+Mono:wght@400;500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 
-@variant dark (&:where(.dark, .dark *));
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root, .theme-emerald {
   --brand-50: #ecfdf5;
@@ -118,7 +118,7 @@
 }
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
   --color-indigo-50: var(--brand-50);
@@ -167,28 +167,49 @@
   body {
     -webkit-tap-highlight-color: transparent;
     touch-action: manipulation;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--brand-500);
+    outline-offset: 2px;
   }
 }
 
 /* Responsive touch targets and safe areas */
 .safe-area-bottom {
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
 .safe-area-top {
-  padding-top: max(0.5rem, env(safe-area-inset-top));
+  padding-top: max(0.35rem, env(safe-area-inset-top));
 }
 
 /* Touch targets: ensures comfortable tap without visual bloating */
 .touch-target {
-  min-height: 44px;
-  min-width: 44px;
+  min-height: 40px;
+  min-width: 40px;
 }
 
-/* Mobile landscape compact utilities for short height screens */
+/* Dedicated Compact Left Rail shown ONLY on short mobile landscape (< 768px width, <= 540px height) */
+.mobile-landscape-rail {
+  display: none;
+}
+
+/* Mobile landscape compact utilities for short height horizontal screens */
 @media (max-height: 540px) and (orientation: landscape) {
   .landscape-compact-header {
-    height: 2.75rem !important;
+    min-height: 2.5rem !important;
+    padding-top: 0.25rem !important;
+    padding-bottom: 0.25rem !important;
   }
   .landscape-compact-py {
     padding-top: 0.25rem !important;
@@ -206,7 +227,33 @@
   .pos-landscape-header {
     padding-top: 0.35rem !important;
     padding-bottom: 0.35rem !important;
+    padding-left: 0.65rem !important;
+    padding-right: 0.65rem !important;
+    gap: 0.3rem !important;
+  }
+  .pos-landscape-tabs-row {
     gap: 0.35rem !important;
+  }
+  .pos-landscape-search-box {
+    padding: 0.35rem 0.5rem !important;
+    gap: 0.35rem !important;
+    border-radius: 1rem !important;
+  }
+  .pos-cart-header {
+    padding: 0.5rem 0.75rem !important;
+  }
+  .pos-cart-items {
+    padding: 0.5rem 0.65rem !important;
+    gap: 0.45rem !important;
+  }
+  .pos-cart-footer {
+    padding: 0.5rem 0.75rem !important;
+    gap: 0.35rem !important;
+  }
+  .pos-cart-cta {
+    padding-top: 0.55rem !important;
+    padding-bottom: 0.55rem !important;
+    margin-top: 0.15rem !important;
   }
   .modal-landscape-compact {
     max-height: 94dvh !important;
@@ -215,17 +262,38 @@
   }
 }
 
-/* Side-by-side POS split view on landscape phones/tablets >= 700px wide */
-@media (min-width: 700px) and (orientation: landscape) {
+/* On narrow phones rotated to landscape (< 768px wide & <= 540px tall), swap top+bottom bars for a slim 54px left icon rail */
+@media (max-width: 767px) and (max-height: 540px) and (orientation: landscape) {
+  .mobile-landscape-rail {
+    display: flex !important;
+  }
+  .mobile-landscape-hide-chrome {
+    display: none !important;
+  }
+  .mobile-landscape-main-pb {
+    padding-bottom: 0 !important;
+  }
+}
+
+/* Side-by-side POS split view on landscape phones/tablets >= 680px wide */
+@media (min-width: 680px) and (orientation: landscape) {
   .pos-landscape-split {
     flex-direction: row !important;
   }
   .pos-landscape-sidebar {
     display: flex !important;
-    width: 290px;
+    width: 270px;
   }
   .pos-landscape-hide-bar {
     display: none !important;
+  }
+  .pos-landscape-catalog-pb {
+    padding-bottom: 1rem !important;
+  }
+}
+@media (min-width: 900px) and (orientation: landscape) {
+  .pos-landscape-sidebar {
+    width: 300px;
   }
 }
 @media (min-width: 1024px) {
@@ -240,7 +308,7 @@
 }
 @media (min-width: 1536px) {
   .pos-landscape-sidebar {
-    width: 410px;
+    width: 405px;
   }
 }
 
@@ -495,12 +563,109 @@ html.dark .gamer-rgb-border {
   --gtr-enter-x: 0.75rem;
 }
 
+@keyframes gtr-qty-pop {
+  0% {
+    transform: scale(0.88);
+  }
+  55% {
+    transform: scale(1.14);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes gtr-shimmer-sweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.gtr-qty-pop {
+  animation: gtr-qty-pop 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.gtr-card-interactive {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 160ms ease;
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .gtr-card-interactive:hover {
+    transform: translate3d(0, -2px, 0);
+    box-shadow: 0 10px 24px -8px rgba(15, 23, 42, 0.1), 0 4px 10px -6px rgba(15, 23, 42, 0.05);
+  }
+  html.dark .gtr-card-interactive:hover {
+    box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(148, 163, 184, 0.12);
+  }
+}
+
+.gtr-card-interactive:active {
+  transform: translate3d(0, 0, 0) scale(0.985);
+}
+
+.gtr-row-interactive {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+              background-color 140ms ease,
+              border-color 140ms ease,
+              box-shadow 160ms ease;
+}
+
+@media (hover: hover) {
+  .gtr-row-interactive:hover {
+    transform: translate3d(2px, 0, 0);
+    box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.07);
+  }
+}
+
+.gtr-row-interactive:active {
+  transform: scale(0.992);
+}
+
+.gtr-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.gtr-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 100%
+  );
+  transform: translate3d(-100%, 0, 0);
+  animation: gtr-shimmer-sweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+html.dark .gtr-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.07) 50%,
+    transparent 100%
+  );
+}
+
 @media (prefers-reduced-motion: reduce) {
   .gamer-rgb-glow,
   .gamer-rgb-border,
   .theme-rgb *,
   .animate-in,
-  .animate-fadeIn {
+  .animate-fadeIn,
+  .gtr-qty-pop,
+  .gtr-shimmer::after,
+  .gtr-card-interactive,
+  .gtr-row-interactive {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

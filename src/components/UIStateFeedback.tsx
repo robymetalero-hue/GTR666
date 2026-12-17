@@ -8,15 +8,15 @@ import { motion } from 'motion/react';
 
 export function TableSkeleton({ rows = 5, cols = 5 }: { rows?: number; cols?: number }) {
     return (
-        <div className="w-full animate-pulse">
-            <div className="h-10 bg-slate-100 dark:bg-slate-850/60 rounded-t-xl mb-2 flex items-center px-4 gap-4">
+        <div className="w-full" aria-busy="true" aria-label="Cargando tabla">
+            <div className="h-10 bg-slate-100 dark:bg-slate-800/50 rounded-t-xl mb-2 flex items-center px-4 gap-4 gtr-shimmer">
                 {Array.from({ length: cols }).map((_, i) => (
-                    <div key={i} className="h-3 bg-slate-200 dark:bg-slate-700/60 rounded-md flex-1" />
+                    <div key={i} className="h-3 bg-slate-200/90 dark:bg-slate-700/60 rounded-md flex-1" />
                 ))}
             </div>
             <div className="flex flex-col gap-2">
                 {Array.from({ length: rows }).map((_, r) => (
-                    <div key={r} className="h-12 bg-slate-50 dark:bg-slate-900/40 rounded-xl flex items-center px-4 gap-4 border border-slate-150/40 dark:border-slate-800/40">
+                    <div key={r} className="h-12 bg-slate-50 dark:bg-slate-900/50 rounded-xl flex items-center px-4 gap-4 border border-slate-200/50 dark:border-slate-800/50 gtr-shimmer">
                         {Array.from({ length: cols }).map((_, c) => (
                             <div key={c} className="h-3.5 bg-slate-200/80 dark:bg-slate-800/80 rounded-md flex-1" />
                         ))}
@@ -29,10 +29,10 @@ export function TableSkeleton({ rows = 5, cols = 5 }: { rows?: number; cols?: nu
 
 export function CardGridSkeleton({ count = 6 }: { count?: number }) {
     return (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 animate-pulse">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3" aria-busy="true" aria-label="Cargando productos">
             {Array.from({ length: count }).map((_, i) => (
-                <div key={i} className="bg-white dark:bg-[#0c111e] rounded-2xl p-3 border border-slate-200/60 dark:border-slate-800 flex flex-col gap-2.5 shadow-xs">
-                    <div className="w-full aspect-square bg-slate-100 dark:bg-slate-850/60 rounded-xl" />
+                <div key={i} className="bg-white dark:bg-[#0c111e] rounded-2xl p-3 border border-slate-200/60 dark:border-slate-800 flex flex-col gap-2.5 shadow-xs gtr-shimmer">
+                    <div className="w-full aspect-square bg-slate-100 dark:bg-slate-800/60 rounded-xl" />
                     <div className="h-3 bg-slate-200 dark:bg-slate-700/60 rounded-md w-3/4" />
                     <div className="h-4 bg-slate-200/90 dark:bg-slate-700/80 rounded-md w-1/2" />
                 </div>
@@ -43,9 +43,9 @@ export function CardGridSkeleton({ count = 6 }: { count?: number }) {
 
 export function StatCardSkeleton({ count = 4 }: { count?: number }) {
     return (
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 animate-pulse">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3" aria-busy="true" aria-label="Cargando métricas">
             {Array.from({ length: count }).map((_, i) => (
-                <div key={i} className="bg-white dark:bg-[#0c111e] p-4 rounded-2xl border border-slate-200/60 dark:border-slate-800 flex flex-col gap-2">
+                <div key={i} className="bg-white dark:bg-[#0c111e] p-4 rounded-2xl border border-slate-200/60 dark:border-slate-800 flex flex-col gap-2 gtr-shimmer">
                     <div className="h-3 bg-slate-200 dark:bg-slate-700/60 rounded-md w-1/3" />
                     <div className="h-6 bg-slate-200/90 dark:bg-slate-700/80 rounded-md w-2/3 my-1" />
                     <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-md w-1/2" />
@@ -77,7 +77,12 @@ export function EmptyState({
     className = ''
 }: EmptyStateProps) {
     return (
-        <div className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center rounded-3xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/40 dark:bg-slate-900/20 ${className}`}>
+        <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className={`flex flex-col items-center justify-center p-8 sm:p-12 text-center rounded-3xl border border-dashed border-slate-200 dark:border-slate-800 bg-white/50 dark:bg-slate-900/25 ${className}`}
+        >
             <div className="w-13 h-13 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-3 shadow-xs">
                 <Icon size={26} strokeWidth={1.75} />
             </div>
@@ -93,13 +98,13 @@ export function EmptyState({
                 <button
                     type="button"
                     onClick={onAction}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white text-xs font-bold rounded-xl transition shadow-xs cursor-pointer flex items-center gap-2"
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 active:scale-[0.97] text-white text-xs font-bold rounded-xl transition duration-150 shadow-xs cursor-pointer flex items-center gap-2"
                 >
                     <RefreshCw size={13} />
                     <span>{actionLabel}</span>
                 </button>
             )}
-        </div>
+        </motion.div>
     );
 }
 

@@ -1674,13 +1674,13 @@ export default function CuentasPorCobrarView() {
         .reduce((acc, current) => acc + current.paid_amount, 0);
 
     return (
-        <div className="p-3 sm:p-5 md:p-6 flex flex-col gap-4 md:gap-5 h-full overflow-y-auto select-none bg-slate-50/20 dark:bg-[#070a10]">
+        <div className="p-3 sm:p-5 md:p-6 pb-6 flex flex-col gap-4 md:gap-5 h-full overflow-y-auto overscroll-contain touch-momentum select-none bg-slate-50/20 dark:bg-[#070a10]">
             
             {/* Header section with Unified Navigation Tab System */}
-            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-200 dark:border-slate-850 pb-4">
+            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-200 dark:border-slate-850 pb-4 shrink-0">
                 <div>
                     <h1 className="text-lg md:text-xl font-sans font-black tracking-tight text-slate-850 dark:text-white uppercase flex items-center gap-2">
-                        <Clock className="text-indigo-600 animate-pulse" size={18} />
+                        <Clock className="text-indigo-600 shrink-0" size={18} />
                         Módulo de Ventas Pendientes, Cotizaciones y CxC
                     </h1>
                     <p className="text-[10.5px] font-bold text-slate-400 mt-1 uppercase tracking-wider font-mono">
@@ -1788,7 +1788,7 @@ export default function CuentasPorCobrarView() {
                             />
                         </div>
 
-                        <div className="flex flex-wrap gap-1.5 w-full md:w-auto">
+                        <div className="flex flex-nowrap sm:flex-wrap overflow-x-auto scrollbar-none gap-1.5 w-full md:w-auto pb-0.5">
                             {[
                                 { id: 'todos', label: `Todos (${pendingSales.length})` },
                                 { id: 'cotizacion', label: `Cotizaciones (${pendingSales.filter(s => (s.order_type || 'envio') === 'cotizacion').length})` },
@@ -1799,7 +1799,7 @@ export default function CuentasPorCobrarView() {
                                 <button
                                     key={tab.id}
                                     onClick={() => setPendingModeFilter(tab.id as any)}
-                                    className={`px-3 py-1.5 rounded-xl text-[10px] font-extrabold uppercase tracking-wider transition cursor-pointer ${
+                                    className={`px-3 py-1.5 rounded-xl text-[10px] font-extrabold uppercase tracking-wider transition cursor-pointer shrink-0 whitespace-nowrap ${
                                         pendingModeFilter === tab.id
                                             ? 'bg-indigo-600 text-white shadow-xs'
                                             : 'bg-slate-50 dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800 text-slate-500 hover:bg-slate-100'
@@ -1812,7 +1812,7 @@ export default function CuentasPorCobrarView() {
                     </div>
 
                     {/* Pending Sales Grid List */}
-                    <div className="flex-grow bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/60 dark:border-slate-850 overflow-hidden shadow-xs flex flex-col min-h-[350px]">
+                    <div className="flex-grow shrink-0 bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/60 dark:border-slate-850 overflow-hidden shadow-xs flex flex-col min-h-[350px]">
                         {loadingPending ? (
                             <div className="p-6">
                                 <CardGridSkeleton count={6} />

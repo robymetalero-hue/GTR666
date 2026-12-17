@@ -328,7 +328,7 @@ export default function Dashboard() {
     const PIE_COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#8b5cf6', '#ec4899', '#64748b'];
 
     return (
-        <div className="p-4 md:p-6 overflow-y-auto h-full flex flex-col gap-6 relative select-none bg-[#f8fafc]/50 dark:bg-[#060911] text-slate-900 dark:text-slate-100">
+        <div className="p-4 md:p-6 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-6 relative select-none bg-[#f8fafc]/50 dark:bg-[#060911] text-slate-900 dark:text-slate-100">
             
             {/* Notification Toast */}
             {notification && (
@@ -1249,7 +1249,7 @@ export default function Dashboard() {
             {/* Modal Resumen Diario Ejecutivo para WhatsApp */}
             {isExecSummaryOpen && (
                 <div className="fixed inset-0 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in duration-150">
-                    <div className="bg-white dark:bg-[#0f1424] rounded-3xl w-full max-w-xl p-6 shadow-2xl border border-slate-200 dark:border-slate-850 flex flex-col gap-4 max-h-[90vh] overflow-hidden">
+                    <div className="bg-white dark:bg-[#0f1424] rounded-3xl w-full max-w-xl p-5 sm:p-6 shadow-2xl border border-slate-200 dark:border-slate-850 flex flex-col gap-4 max-h-[92dvh] modal-landscape-compact overflow-hidden">
                         <div className="flex justify-between items-center border-b border-slate-100 dark:border-slate-850 pb-3">
                             <div className="flex items-center gap-2.5">
                                 <div className="p-2 rounded-xl bg-emerald-500/10 text-emerald-500">

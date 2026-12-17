@@ -71,7 +71,7 @@ export function InicioView() {
     const formatCurrency = (val: number) => new Intl.NumberFormat('es-BO', { style: 'currency', currency: 'BOB' }).format(val);
 
     return (
-        <div className="p-5 md:p-8 overflow-y-auto h-full flex flex-col gap-6 select-none bg-slate-50/50 dark:bg-[#070a10]">
+        <div className="p-4 sm:p-5 md:p-8 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-5 sm:gap-6 select-none bg-slate-50/50 dark:bg-[#070a10]">
             {/* Elegant Header */}
             <div className="relative overflow-hidden rounded-3xl bg-slate-900 dark:bg-slate-950 p-6 md:p-10 text-white shadow-2xl border border-slate-800">
                 <div className="absolute top-0 right-0 p-12 opacity-20 pointer-events-none mix-blend-screen">
@@ -197,7 +197,7 @@ export function InicioView() {
                     {/* POS register */}
                     <div 
                         onClick={() => setView('pos')}
-                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between h-48 cursor-pointer hover:shadow-xl hover:shadow-blue-500/5 transition-all duration-300 hover:-translate-y-1"
+                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-5 sm:p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between gap-4 min-h-[10.5rem] h-auto cursor-pointer hover:shadow-xl hover:shadow-blue-500/5 transition-all duration-300 hover:-translate-y-1"
                     >
                         <div className="absolute -right-6 -top-6 w-32 h-32 bg-blue-500/5 rounded-full group-hover:bg-blue-500/10 transition-colors blur-2xl"></div>
                         <div className="w-12 h-12 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-2xl flex items-center justify-center relative z-10 group-hover:scale-110 transition-transform">
@@ -212,7 +212,7 @@ export function InicioView() {
                     {/* Stock listing */}
                     <div 
                         onClick={() => setView('productos')}
-                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between h-48 cursor-pointer hover:shadow-xl hover:shadow-violet-500/5 transition-all duration-300 hover:-translate-y-1"
+                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-5 sm:p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between gap-4 min-h-[10.5rem] h-auto cursor-pointer hover:shadow-xl hover:shadow-violet-500/5 transition-all duration-300 hover:-translate-y-1"
                     >
                         <div className="absolute -right-6 -top-6 w-32 h-32 bg-violet-500/5 rounded-full group-hover:bg-violet-500/10 transition-colors blur-2xl"></div>
                         <div className="w-12 h-12 bg-violet-500/10 text-violet-600 dark:text-violet-400 rounded-2xl flex items-center justify-center relative z-10 group-hover:scale-110 transition-transform">
@@ -227,7 +227,7 @@ export function InicioView() {
                     {/* Historical sales log */}
                     <div 
                         onClick={() => setView('historial_ventas')}
-                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between h-48 cursor-pointer hover:shadow-xl hover:shadow-emerald-500/5 transition-all duration-300 hover:-translate-y-1"
+                        className="group relative overflow-hidden bg-white dark:bg-[#0c111e] p-5 sm:p-6 rounded-3xl border border-slate-200/80 dark:border-slate-850 flex flex-col justify-between gap-4 min-h-[10.5rem] h-auto cursor-pointer hover:shadow-xl hover:shadow-emerald-500/5 transition-all duration-300 hover:-translate-y-1"
                     >
                         <div className="absolute -right-6 -top-6 w-32 h-32 bg-emerald-500/5 rounded-full group-hover:bg-emerald-500/10 transition-colors blur-2xl"></div>
                         <div className="w-12 h-12 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-2xl flex items-center justify-center relative z-10 group-hover:scale-110 transition-transform">
@@ -1141,7 +1141,7 @@ export function HistorialVentasView() {
     return (
         <div 
             id="historial-ventas-view" 
-            className="p-4 sm:p-5 md:p-6 overflow-y-auto h-full flex flex-col gap-4 sm:gap-5 select-none bg-neutral-50/60 dark:bg-[#070a10] touch-momentum"
+            className="p-3.5 sm:p-5 md:p-6 pb-6 overflow-y-auto overscroll-contain h-full flex flex-col gap-4 sm:gap-5 select-none bg-neutral-50/60 dark:bg-[#070a10] touch-momentum"
             style={outerScroll.style}
             {...outerScroll.touchHandlers}
         >
@@ -1328,9 +1328,9 @@ export function HistorialVentasView() {
             )}
 
             {/* Main Content Layout */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5 min-w-0">
                 {/* Sales List Table & Mobile Cards */}
-                <div className="lg:col-span-2 bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/80 dark:border-slate-850 overflow-hidden flex flex-col shadow-xs">
+                <div className="lg:col-span-2 min-w-0 bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/80 dark:border-slate-850 overflow-hidden flex flex-col shadow-xs">
                     
                     {/* FILTROS INTELIGENTES */}
                     <div className="p-3.5 sm:p-4.5 border-b border-slate-100 dark:border-slate-850/80 bg-slate-50/50 dark:bg-slate-900/30 flex flex-col gap-3">
@@ -1432,7 +1432,7 @@ export function HistorialVentasView() {
 
                     {/* Sales Records Container */}
                     <div 
-                        className="overflow-y-auto touch-momentum max-h-[580px]"
+                        className="overflow-y-auto overscroll-contain touch-momentum max-h-[min(580px,62dvh)]"
                         style={listScroll.style}
                         {...listScroll.touchHandlers}
                     >
@@ -1515,7 +1515,7 @@ export function HistorialVentasView() {
                         </div>
 
                         {/* Desktop Table View (>= 640px) */}
-                        <div className="hidden sm:block">
+                        <div className="hidden sm:block overflow-x-auto">
                             <table className="w-full text-left">
                                 <thead className="sticky top-0 bg-[#f8fafc] dark:bg-[#080d15] border-b border-slate-150 dark:border-slate-850 text-[9px] font-bold text-slate-400 uppercase tracking-widest z-10">
                                     <tr>
@@ -2213,7 +2213,7 @@ export function DepartamentosView() {
     };
 
     return (
-        <div className="p-5 md:p-6 overflow-y-auto h-full flex flex-col gap-5 select-none bg-neutral-50/50 dark:bg-[#070a10]">
+        <div className="p-4 sm:p-5 md:p-6 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-5 select-none bg-neutral-50/50 dark:bg-[#070a10]">
             <div className="bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-200/60 dark:border-slate-850 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                 <div>
                     <div className="flex items-center gap-2">
@@ -2546,7 +2546,7 @@ export function DevolucionesView() {
     });
 
     return (
-        <div className="p-5 md:p-6 overflow-y-auto h-full flex flex-col gap-5 select-none bg-neutral-50/50 dark:bg-[#070a10]">
+        <div className="p-4 sm:p-5 md:p-6 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-5 select-none bg-neutral-50/50 dark:bg-[#070a10]">
             <div className="bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-200/60 dark:border-slate-850">
                 <div className="flex items-center gap-2">
                     <Undo2 className="text-blue-500 shrink-0" size={16} />
@@ -2561,9 +2561,9 @@ export function DevolucionesView() {
                 </div>
             )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 min-w-0">
                 {/* Search past tickets */}
-                <div className="lg:col-span-2 bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/60 dark:border-slate-850 flex flex-col overflow-hidden max-h-[560px]">
+                <div className="lg:col-span-2 min-w-0 bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200/60 dark:border-slate-850 flex flex-col overflow-hidden max-h-[min(560px,64dvh)]">
                     <div className="p-4 border-b border-slate-100 dark:border-slate-850 flex items-center">
                         <div className="relative flex-1">
                             <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-slate-400 pointer-events-none">
@@ -2869,7 +2869,7 @@ export function AnalisisView() {
     };
 
     return (
-        <div className="p-5 md:p-6 overflow-y-auto h-full flex flex-col gap-5 select-none bg-[#f8fafc]/40 dark:bg-[#070a10]">
+        <div className="p-4 sm:p-5 md:p-6 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-5 select-none bg-[#f8fafc]/40 dark:bg-[#070a10]">
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-150 dark:border-slate-850 shadow-sm">
                 <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -2890,7 +2890,7 @@ export function AnalisisView() {
                     <span className="text-xl font-black font-mono text-slate-850 dark:text-slate-100 mt-1">Bs. {averageTicket.toFixed(2)}</span>
                 </div>
                 <div className="bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-155 dark:border-slate-850 shadow-sm flex flex-col gap-1">
-                    <span className="text-[10px] font-extrabold text-slate-404 uppercase tracking-widest block font-sans">Volumen de Transacciones</span>
+                    <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest block font-sans">Volumen de Transacciones</span>
                     <span className="text-xl font-black font-mono text-slate-850 dark:text-slate-100 mt-1">{totalTransactions} ventas</span>
                 </div>
                 <div className="bg-white dark:bg-[#0c111e] p-5 rounded-3xl border border-slate-155 dark:border-slate-850 shadow-sm flex flex-col gap-1">

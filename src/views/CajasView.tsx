@@ -446,7 +446,7 @@ export default function CajasView() {
   });
 
   return (
-    <div id="cajas-view" className="p-4 md:p-6 overflow-y-auto h-full flex flex-col gap-6 select-none bg-slate-50/50 dark:bg-[#070a10]">
+    <div id="cajas-view" className="p-4 md:p-6 pb-6 overflow-y-auto overscroll-contain touch-momentum h-full flex flex-col gap-6 select-none bg-slate-50/50 dark:bg-[#070a10]">
       
       {/* Cabecera del Módulo */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white dark:bg-[#0c111e] p-5 rounded-2xl border border-slate-200/80 dark:border-slate-850/40 gap-4 shadow-sm">
@@ -1446,7 +1446,7 @@ export default function CajasView() {
           onClick={() => setShowTraceTicketModal(false)}
         >
           <div
-            className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-850 w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]"
+            className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-850 w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-200 flex flex-col max-h-[92dvh] modal-landscape-compact"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}

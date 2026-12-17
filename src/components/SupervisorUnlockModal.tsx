@@ -21,8 +21,6 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
     const [isLoading, setIsLoading] = useState(false);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-    if (!isOpen) return null;
-
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!password.trim()) {
@@ -72,33 +70,35 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
 
     return (
         <AnimatePresence>
-            <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+            {isOpen && (
+            <div key="supervisor-unlock-root" className="fixed inset-0 z-[100] flex items-center justify-center p-4">
                 {/* Backdrop */}
                 <motion.div
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
+                    transition={{ duration: 0.16 }}
                     className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
                     onClick={onClose}
                 />
 
                 {/* Dialog Content */}
                 <motion.div
-                    initial={{ opacity: 0, scale: 0.95, y: 10 }}
+                    initial={{ opacity: 0, scale: 0.96, y: 8 }}
                     animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.95, y: 10 }}
-                    transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+                    exit={{ opacity: 0, scale: 0.96, y: 6 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                     className="relative w-full max-w-md bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-7 overflow-hidden z-10"
                 >
                     {/* Header */}
                     <div className="flex items-start justify-between gap-3 mb-5">
                         <div className="flex items-center gap-3">
                             <div className="w-11 h-11 rounded-2xl bg-amber-500/10 dark:bg-amber-400/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-                                <ShieldCheck size={22} className="animate-pulse" />
+                                <ShieldCheck size={22} />
                             </div>
                             <div>
                                 <span className="text-[10px] font-black uppercase tracking-wider text-amber-600 dark:text-amber-400 font-mono">
-                                    Modo Kiosco • Seguridad
+                                    Modo Kiosco · Seguridad
                                 </span>
                                 <h3 className="text-base font-black text-slate-900 dark:text-white leading-tight">
                                     {actionLabel ? 'Autorización de Supervisor' : 'Desbloqueo de Supervisor'}
@@ -108,7 +108,8 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
                         <button
                             type="button"
                             onClick={onClose}
-                            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition cursor-pointer"
+                            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition active:scale-95 cursor-pointer"
+                            aria-label="Cerrar ventana"
                         >
                             <X size={16} />
                         </button>
@@ -122,16 +123,21 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
                         )}
                     </p>
 
-                    {errorMessage && (
-                        <motion.div
-                            initial={{ opacity: 0, y: -6 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            className="mb-4 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2.5"
-                        >
-                            <AlertCircle size={16} className="shrink-0" />
-                            <span>{errorMessage}</span>
-                        </motion.div>
-                    )}
+                    <AnimatePresence mode="wait">
+                        {errorMessage && (
+                            <motion.div
+                                key={errorMessage}
+                                initial={{ opacity: 0, x: -6 }}
+                                animate={{ opacity: 1, x: [0, -5, 5, -3, 3, 0] }}
+                                exit={{ opacity: 0, y: -4 }}
+                                transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                                className="mb-4 p-3 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 text-xs font-semibold flex items-center gap-2.5"
+                            >
+                                <AlertCircle size={16} className="shrink-0" />
+                                <span>{errorMessage}</span>
+                            </motion.div>
+                        )}
+                    </AnimatePresence>
 
                     <form onSubmit={handleSubmit} className="flex flex-col gap-4">
                         <div>
@@ -206,6 +212,7 @@ export const SupervisorUnlockModal: React.FC<SupervisorUnlockModalProps> = ({
                     </form>
                 </motion.div>
             </div>
+            )}
         </AnimatePresence>
     );
 };

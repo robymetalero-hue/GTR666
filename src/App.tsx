@@ -715,38 +715,39 @@ function AppLayout() {
 
         return (
             <motion.button
-                whileHover={{ scale: 1.02, x: 4 }}
-                whileTap={{ scale: 0.98 }}
+                whileHover={{ x: 2 }}
+                whileTap={{ scale: 0.985 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
                 onClick={() => {
                     setView(targetView);
                     setMobileSidebarOpen(false);
                 }}
-                className={`w-full flex items-center gap-3.5 px-4.5 py-3 rounded-2xl font-bold text-xs uppercase tracking-wide cursor-pointer relative overflow-hidden transition-colors duration-205 group ${
+                className={`w-full flex items-center gap-3.5 px-4 py-2.5 rounded-xl font-bold text-xs tracking-wide cursor-pointer relative overflow-hidden transition-colors duration-150 group ${
                     isActive 
-                        ? 'text-[#2563eb] dark:text-[#38bdf8]' 
-                        : 'text-slate-600 dark:text-slate-300 hover:text-[#1d4ed8] dark:hover:text-[#38bdf8]'
+                        ? 'text-indigo-700 dark:text-sky-300 font-extrabold' 
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/70 dark:hover:bg-slate-800/40 hover:text-slate-900 dark:hover:text-white'
                 }`}
             >
-                {/* Elastic physical sliding pill backdrop */}
+                {/* Elastic physical sliding surface backdrop */}
                 {isActive && (
                     <motion.div
                         layoutId="active-nav-indicator"
-                        className="absolute inset-0 bg-[#2563eb]/10 dark:bg-[#1d4ed8]/15 border-l-4 border-[#2563eb]"
-                        transition={{ type: "spring", stiffness: 380, damping: 28 }}
+                        className="absolute inset-0 bg-indigo-500/10 dark:bg-sky-500/15 rounded-xl border border-indigo-500/15 dark:border-sky-400/20"
+                        transition={{ type: "spring", stiffness: 420, damping: 32 }}
                     />
                 )}
                 <span className="relative z-10 flex items-center justify-between w-full">
-                    <span className="flex items-center gap-3.5">
+                    <span className="flex items-center gap-3">
                         <AnimatedMenuIcon Icon={Icon} targetView={targetView} isActive={isActive} />
-                        <span>{label}</span>
+                        <span className="truncate">{label}</span>
                     </span>
                     {(targetView === 'inventario' || targetView === 'productos') && user?.role === 'admin' && lowStockCount > 0 && (
-                        <span className="bg-rose-500 text-white font-black text-[9px] px-2 py-0.5 rounded-full animate-pulse tracking-tight shrink-0 shadow-sm relative z-20">
+                        <span className="bg-rose-500 text-white font-mono font-black text-[9px] px-1.5 py-0.5 rounded-md tracking-tight shrink-0 shadow-xs relative z-20">
                             {lowStockCount}
                         </span>
                     )}
                     {targetView === 'conteo_fisico' && inventoryLock?.activeCount?.status === 'completado' && (
-                        <span className="bg-amber-500 text-white font-black text-[9px] px-2 py-0.5 rounded-full animate-pulse tracking-tight shrink-0 shadow-sm relative z-20">
+                        <span className="bg-amber-500 text-slate-950 font-black text-[9px] px-1.5 py-0.5 rounded-md tracking-tight shrink-0 shadow-xs relative z-20">
                             Revisar
                         </span>
                     )}
@@ -766,99 +767,154 @@ function AppLayout() {
                 onClick={() => setView(targetView)}
                 title={label}
                 aria-label={label}
-                className={`w-11 h-11 mx-auto rounded-2xl flex items-center justify-center relative group transition-all duration-200 cursor-pointer touch-target shrink-0 ${
+                className={`w-11 h-11 mx-auto rounded-2xl flex items-center justify-center relative group transition-colors duration-150 active:scale-95 cursor-pointer touch-target shrink-0 ${
                     isActive 
-                        ? 'bg-blue-600 text-white shadow-md shadow-blue-500/25 dark:bg-sky-500 dark:text-slate-950 font-black' 
+                        ? 'text-white dark:text-slate-950 font-black' 
                         : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
                 }`}
             >
-                <Icon size={18} />
+                {isActive && (
+                    <motion.div
+                        layoutId="collapsed-nav-indicator"
+                        className="absolute inset-0 bg-blue-600 dark:bg-sky-400 rounded-2xl shadow-md shadow-blue-500/20"
+                        transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                    />
+                )}
+                <Icon size={18} className="relative z-10" />
                 {(targetView === 'inventario' || targetView === 'productos') && user?.role === 'admin' && lowStockCount > 0 && (
-                    <span className="absolute -top-1 -right-1 bg-rose-500 text-white font-black text-[9px] w-4 h-4 rounded-full flex items-center justify-center animate-pulse shrink-0 shadow-sm">
+                    <span className="absolute -top-1 -right-1 bg-rose-500 text-white font-mono font-black text-[9px] w-4 h-4 rounded-full flex items-center justify-center shrink-0 shadow-sm z-20">
                         {lowStockCount > 9 ? '9+' : lowStockCount}
                     </span>
                 )}
                 {targetView === 'conteo_fisico' && inventoryLock?.activeCount?.status === 'completado' && (
-                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 rounded-full animate-ping" />
+                    <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 rounded-full animate-ping z-20" />
                 )}
             </button>
         );
     };
 
     const collapsedSidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 py-3 px-2">
-            <div className="flex flex-col items-center gap-3">
-                <div className="flex flex-col items-center gap-2">
-                    <button
-                        onClick={toggleSidebar}
-                        className="w-10 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 flex items-center justify-center text-white shadow-lg shadow-blue-500/20 active:scale-95 transition-all cursor-pointer"
-                        title="Expandir barra lateral"
-                        aria-label="Expandir barra lateral"
-                    >
-                        <PanelLeftOpen size={18} />
-                    </button>
-                    <OfflineStatusHUD variant="compact" />
-                </div>
-
-                <div className="w-8 h-px bg-slate-200 dark:bg-slate-800" />
-
-                <div className="flex flex-col gap-1 w-full items-center overflow-y-auto max-h-[calc(100vh-210px)] scrollbar-none py-1">
-                    {renderCollapsedNavItem('inicio', 'Inicio', Home)}
-                    {renderCollapsedNavItem('pos', 'Vender / Terminal POS', ShoppingCart)}
-                    {renderCollapsedNavItem('historial_ventas', 'Historial de Ventas', Receipt, 'view_sales')}
-                    {(canAccessCredits || canAccessPendingSales) && renderCollapsedNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
-                    {renderCollapsedNavItem('productos', 'Inventario de Productos', PackageSearch, 'view_inventory')}
-                    {renderCollapsedNavItem('departamentos', 'Departamentos', Folder, 'view_inventory')}
-                    {(hasPermission(user, 'view_inventory') || hasPermission(user, 'physical_control_checklist')) && renderCollapsedNavItem('conteo_fisico', 'Control Físico de Inventario', ClipboardCheck)}
-                    {renderCollapsedNavItem('devoluciones', 'Devoluciones y Mermas', Undo2, 'view_inventory')}
-                    {renderCollapsedNavItem('reportes', 'Dashboard y Reportes', LayoutDashboard, 'view_reports')}
-                    {renderCollapsedNavItem('analisis', 'Analítica y Proyecciones', TrendingUp, 'view_reports')}
-                    {renderCollapsedNavItem('auditoria', 'Auditoría del Sistema', History, 'view_audit')}
-                    {renderCollapsedNavItem('cajas', 'Cajas & Ingresos', Landmark, 'manage_caja')}
-                    {renderCollapsedNavItem('configuraciones', 'Configuraciones', Settings)}
-                    {isAdminUser(user) && renderCollapsedNavItem('diagnostico', 'Diagnósticos & IA', Activity, 'view_diagnostics')}
-                    {canAccessForensicAudit(user) && renderCollapsedNavItem('auditoria_forense', 'Auditoría Forense IA', ShieldCheck, 'access_forensic_audit')}
-                    {isAdminUser(user) && renderCollapsedNavItem('usuarios', 'Usuarios', Users)}
-                </div>
+        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 py-2.5 px-1.5 overflow-hidden">
+            <div className="flex flex-col items-center gap-2 shrink-0 pb-2">
+                <button
+                    onClick={() => {
+                        if (window.innerWidth < 1024) {
+                            setMobileSidebarOpen(prev => !prev);
+                        } else {
+                            toggleSidebar();
+                        }
+                    }}
+                    className="w-10 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 flex items-center justify-center text-white shadow-md shadow-blue-500/20 active:scale-95 transition-all cursor-pointer shrink-0"
+                    title="Expandir menú"
+                    aria-label="Expandir menú"
+                >
+                    <PanelLeftOpen size={17} />
+                </button>
+                <OfflineStatusHUD variant="compact" />
+                <div className="w-7 h-px bg-slate-200 dark:bg-slate-800 mt-0.5" />
             </div>
 
-            <div className="flex flex-col items-center gap-2 pt-2 border-t border-slate-200/60 dark:border-slate-800">
+            <div className="flex-1 min-h-0 flex flex-col gap-1 w-full items-center overflow-y-auto overscroll-contain touch-momentum scrollbar-none py-1">
+                {renderCollapsedNavItem('inicio', 'Inicio', Home)}
+                {renderCollapsedNavItem('pos', 'Vender / Terminal POS', ShoppingCart)}
+                {renderCollapsedNavItem('historial_ventas', 'Historial de Ventas', Receipt, 'view_sales')}
+                {(canAccessCredits || canAccessPendingSales) && renderCollapsedNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
+                {renderCollapsedNavItem('productos', 'Inventario de Productos', PackageSearch, 'view_inventory')}
+                {renderCollapsedNavItem('departamentos', 'Departamentos', Folder, 'view_inventory')}
+                {(hasPermission(user, 'view_inventory') || hasPermission(user, 'physical_control_checklist')) && renderCollapsedNavItem('conteo_fisico', 'Control Físico de Inventario', ClipboardCheck)}
+                {renderCollapsedNavItem('devoluciones', 'Devoluciones y Mermas', Undo2, 'view_inventory')}
+                {renderCollapsedNavItem('reportes', 'Dashboard y Reportes', LayoutDashboard, 'view_reports')}
+                {renderCollapsedNavItem('analisis', 'Analítica y Proyecciones', TrendingUp, 'view_reports')}
+                {renderCollapsedNavItem('auditoria', 'Auditoría del Sistema', History, 'view_audit')}
+                {renderCollapsedNavItem('cajas', 'Cajas & Ingresos', Landmark, 'manage_caja')}
+                {renderCollapsedNavItem('configuraciones', 'Configuraciones', Settings)}
+                {isAdminUser(user) && renderCollapsedNavItem('diagnostico', 'Diagnósticos & IA', Activity, 'view_diagnostics')}
+                {canAccessForensicAudit(user) && renderCollapsedNavItem('auditoria_forense', 'Auditoría Forense IA', ShieldCheck, 'access_forensic_audit')}
+                {isAdminUser(user) && renderCollapsedNavItem('usuarios', 'Usuarios', Users)}
+            </div>
+
+            <div className="flex flex-col items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-slate-800 shrink-0">
                 <button
                     onClick={() => setDarkMode(!darkMode)}
-                    className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+                    className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
                     title={darkMode ? "Modo Claro" : "Modo Oscuro"}
                     aria-label="Cambiar tema"
                 >
-                    {darkMode ? <Sun size={16} className="text-amber-400" /> : <Moon size={16} />}
+                    {darkMode ? <Sun size={15} className="text-amber-400" /> : <Moon size={15} />}
                 </button>
                 <button
-                    onClick={async () => {
-                        const confirmClose = window.confirm("¿Seguro que deseas salir del terminal de caja fiscal?");
-                        if (confirmClose) {
-                            await setUser(null);
-                        }
-                    }}
-                    className="w-10 h-10 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+                    onClick={handleSafeLogout}
+                    className="w-9 h-9 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
                     title="Cerrar sesión"
                     aria-label="Cerrar sesión"
                 >
-                    <LogOut size={16} />
+                    <LogOut size={15} />
+                </button>
+            </div>
+        </div>
+    );
+
+    const kioskCollapsedSidebarContent = (
+        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 py-2.5 px-1.5 overflow-hidden">
+            <div className="flex flex-col items-center gap-2 shrink-0 pb-2">
+                <div className="w-9 h-9 rounded-xl bg-amber-500 flex items-center justify-center text-white shadow-md shadow-amber-500/20 shrink-0" title="Modo Kiosco">
+                    <Store size={16} />
+                </div>
+                <OfflineStatusHUD variant="compact" />
+                <div className="w-7 h-px bg-slate-200 dark:bg-slate-800 mt-0.5" />
+            </div>
+
+            <div className="flex-1 min-h-0 flex flex-col gap-1 w-full items-center overflow-y-auto overscroll-contain touch-momentum scrollbar-none py-1">
+                {renderCollapsedNavItem('pos', 'Punto de Venta', ShoppingCart)}
+                {canAccessPendingSales && renderCollapsedNavItem('cuentas_por_cobrar', 'Ventas Pendientes', Clock)}
+                {renderCollapsedNavItem('cajas', 'Mi Caja', Landmark)}
+                {renderCollapsedNavItem('historial_ventas', 'Mis Ventas de Hoy', Receipt)}
+                {renderCollapsedNavItem('conteo_fisico', 'Conteo Físico', ClipboardCheck)}
+            </div>
+
+            <div className="flex flex-col items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-slate-800 shrink-0">
+                <button
+                    type="button"
+                    onClick={toggleFullscreen}
+                    className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+                    title={isFullscreen ? "Salir de Pantalla Completa" : "Pantalla Completa"}
+                    aria-label="Pantalla Completa"
+                >
+                    {isFullscreen ? <Minimize size={15} /> : <Maximize size={15} />}
+                </button>
+                <button
+                    type="button"
+                    onClick={() => setIsSupervisorModalOpen(true)}
+                    className="w-9 h-9 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-400 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+                    title="Desbloqueo de Supervisor"
+                    aria-label="Desbloqueo de Supervisor"
+                >
+                    <ShieldCheck size={15} />
+                </button>
+                <button
+                    type="button"
+                    onClick={handleSafeLogout}
+                    className="w-9 h-9 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 flex items-center justify-center hover:scale-105 active:scale-95 transition cursor-pointer"
+                    title="Cerrar sesión"
+                    aria-label="Cerrar sesión"
+                >
+                    <LogOut size={15} />
                 </button>
             </div>
         </div>
     );
 
     const sidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-800/40">
-            <div>
+        <div className="flex flex-col h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 overflow-hidden">
+            <div className="shrink-0">
                 {/* Header logo container */}
                 <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-xl shadow-blue-500/15">
-                            <Store size={16} className="animate-pulse" />
+                        <div className="w-8 h-8 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-500/15">
+                            <Store size={16} />
                         </div>
                         <div className="flex flex-col">
-                            <span className="font-sans font-black text-slate-800 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
+                            <span className="font-sans font-extrabold text-slate-800 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
                             <div className="mt-1">
                                 <OfflineStatusHUD variant="badge" />
                             </div>
@@ -870,15 +926,15 @@ function AppLayout() {
                                 onClick={() => {
                                     safeDispatchEvent('open-ai-quick-commands');
                                 }}
-                                className="w-8 h-8 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/50 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-550/15 cursor-pointer hover:scale-105 transition-all duration-200 shadow-sm"
+                                className="w-8 h-8 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/50 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 cursor-pointer hover:scale-105 active:scale-95 transition-all duration-150 shadow-xs"
                                 title="Llamar a la IA"
                             >
-                                <Sparkles size={13} className="text-indigo-500 animate-pulse" />
+                                <Sparkles size={13} className="text-indigo-500" />
                             </button>
                         )}
                         <button
                             onClick={toggleSidebar}
-                            className="hidden md:flex w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 items-center justify-center text-slate-500 dark:text-slate-400 transition cursor-pointer"
+                            className="hidden lg:flex w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 items-center justify-center text-slate-500 dark:text-slate-400 transition cursor-pointer"
                             title="Colapsar barra lateral"
                             aria-label="Colapsar barra lateral"
                         >
@@ -888,7 +944,7 @@ function AppLayout() {
                 </div>
 
                 {/* Exquisitely Exposed Theme Switcher */}
-                <div className="px-4.5 py-2 mt-2.5">
+                <div className="px-4 py-2 mt-2">
                     <div className="relative flex p-1 bg-slate-100 dark:bg-[#070a10] rounded-2xl border border-slate-200/50 dark:border-slate-800/80 select-none">
                         <button
                             type="button"
@@ -907,7 +963,7 @@ function AppLayout() {
                                     transition={{ type: "spring", stiffness: 350, damping: 25 }}
                                 />
                             )}
-                            <Sun size={12} className="relative z-10 text-amber-500 animate-pulse" />
+                            <Sun size={12} className="relative z-10 text-amber-500" />
                             <span className="relative z-10">Claro</span>
                         </button>
                         <button
@@ -917,14 +973,14 @@ function AppLayout() {
                                 if (theme === 'rgb') setTheme('emerald');
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                darkMode && theme !== 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800'
+                                darkMode && theme !== 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                             }`}
                         >
                             {darkMode && theme !== 'rgb' && (
                                 <motion.div
                                     layoutId="theme-active-pill"
                                     className="absolute inset-0 bg-[#0c111e] shadow-sm border border-slate-800 rounded-xl"
-                                    transition={{ type: "spring", stiffness: 350, damping: 25 }}
+                                    transition={{ type: "spring", stiffness: 400, damping: 30 }}
                                 />
                             )}
                             <Moon size={12} className="relative z-10 text-blue-400" />
@@ -944,55 +1000,54 @@ function AppLayout() {
                                 <motion.div
                                     layoutId="theme-active-pill"
                                     className="absolute inset-0 rounded-xl gamer-rgb-glow"
-                                    transition={{ type: "spring", stiffness: 380, damping: 28 }}
+                                    transition={{ type: "spring", stiffness: 400, damping: 30 }}
                                 />
                             )}
-                            <Sparkles size={11} className={`relative z-10 ${theme === 'rgb' ? 'text-white animate-pulse' : 'text-pink-400'}`} />
+                            <Sparkles size={11} className={`relative z-10 ${theme === 'rgb' ? 'text-white' : 'text-pink-400'}`} />
                             <span className="relative z-10 font-black tracking-widest">Modo RGB</span>
                         </button>
                     </div>
                 </div>
+            </div>
 
-                {/* Categorized menu groups matching Image 1 */}
-                <div className="flex flex-col gap-5 p-3.5 overflow-y-auto max-h-[75vh]">
-                    
-                    {/* PRINCIPAL SECTION */}
-                    <div className="flex flex-col gap-1">
-                        <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Principal</span>
-                        {renderNavItem('inicio', 'Inicio', Home)}
-                        {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
-                        {(canAccessCredits || canAccessPendingSales) && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
-                        {renderNavItem('historial_ventas', 'Historial Ventas', Receipt, 'view_sales')}
-                    </div>
+            {/* Categorized menu groups — true flex-1 scrollable area so footer never clips on short screens */}
+            <div className="flex-1 min-h-0 flex flex-col gap-4 p-3.5 overflow-y-auto overscroll-contain touch-momentum">
+                {/* PRINCIPAL SECTION */}
+                <div className="flex flex-col gap-1">
+                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4 mb-1 font-mono">Principal</span>
+                    {renderNavItem('inicio', 'Inicio', Home)}
+                    {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
+                    {(canAccessCredits || canAccessPendingSales) && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes / CxC', Clock)}
+                    {renderNavItem('historial_ventas', 'Historial Ventas', Receipt, 'view_sales')}
+                </div>
 
-                    {/* INVENTARIO SECTION */}
-                    <div className="flex flex-col gap-1">
-                        <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Inventario</span>
-                        {renderNavItem('productos', 'Productos', PackageSearch, 'view_inventory')}
-                        {renderNavItem('departamentos', 'Departamentos', Folder, 'view_inventory')}
-                        {renderNavItem('inventario', 'Inventario', ClipboardCheck, 'view_inventory')}
-                        {(hasPermission(user, 'view_inventory') || hasPermission(user, 'physical_control_checklist')) && renderNavItem('conteo_fisico', 'Control Físico', ClipboardCheck)}
-                        {renderNavItem('devoluciones', 'Devoluciones', Undo2, 'view_inventory')}
-                    </div>
+                {/* INVENTARIO SECTION */}
+                <div className="flex flex-col gap-1">
+                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4 mb-1 font-mono">Inventario</span>
+                    {renderNavItem('productos', 'Productos', PackageSearch, 'view_inventory')}
+                    {renderNavItem('departamentos', 'Departamentos', Folder, 'view_inventory')}
+                    {renderNavItem('inventario', 'Inventario', ClipboardCheck, 'view_inventory')}
+                    {(hasPermission(user, 'view_inventory') || hasPermission(user, 'physical_control_checklist')) && renderNavItem('conteo_fisico', 'Control Físico', ClipboardCheck)}
+                    {renderNavItem('devoluciones', 'Devoluciones', Undo2, 'view_inventory')}
+                </div>
 
-                    {/* ADMINISTRACION SECTION */}
-                    <div className="flex flex-col gap-1">
-                        <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Administración</span>
-                        {renderNavItem('reportes', 'Reportes', LayoutDashboard, 'view_reports')}
-                        {renderNavItem('analisis', 'Análisis Productos', TrendingUp, 'view_reports')}
-                        {renderNavItem('cajas', 'Cajas & Ingresos', Landmark, 'manage_caja')}
-                        {renderNavItem('auditoria', 'Registro de Actividad', History, 'view_audit')}
-                        {renderNavItem('configuraciones', 'Configuraciones', Settings)}
-                        {renderNavItem('hardware', 'Conexión de Hardware', Cpu)}
-                        {isAdminUser(user) && renderNavItem('diagnostico', 'Diagnósticos & IA', Activity, 'view_diagnostics')}
-                        {canAccessForensicAudit(user) && renderNavItem('auditoria_forense', 'Auditoría Forense IA', ShieldCheck, 'access_forensic_audit')}
-                        {isAdminUser(user) && renderNavItem('usuarios', 'Usuarios', Users)}
-                    </div>
+                {/* ADMINISTRACION SECTION */}
+                <div className="flex flex-col gap-1">
+                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4 mb-1 font-mono">Administración</span>
+                    {renderNavItem('reportes', 'Reportes', LayoutDashboard, 'view_reports')}
+                    {renderNavItem('analisis', 'Análisis Productos', TrendingUp, 'view_reports')}
+                    {renderNavItem('cajas', 'Cajas & Ingresos', Landmark, 'manage_caja')}
+                    {renderNavItem('auditoria', 'Registro de Actividad', History, 'view_audit')}
+                    {renderNavItem('configuraciones', 'Configuraciones', Settings)}
+                    {renderNavItem('hardware', 'Conexión de Hardware', Cpu)}
+                    {isAdminUser(user) && renderNavItem('diagnostico', 'Diagnósticos & IA', Activity, 'view_diagnostics')}
+                    {canAccessForensicAudit(user) && renderNavItem('auditoria_forense', 'Auditoría Forense IA', ShieldCheck, 'access_forensic_audit')}
+                    {isAdminUser(user) && renderNavItem('usuarios', 'Usuarios', Users)}
                 </div>
             </div>
 
             {/* User Profile module matching Image 1 */}
-            <div className="p-4 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/10 flex flex-col gap-3">
+            <div className="p-3.5 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/10 flex flex-col gap-2.5 shrink-0">
                 <div className="flex items-center gap-3">
                     <div className="w-9 h-9 rounded-full bg-indigo-50 dark:bg-indigo-950 flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-indigo-550/15">
                         <span className="font-extrabold text-sm uppercase">{(user?.username || 'R')[0]}</span>
@@ -1003,12 +1058,10 @@ function AppLayout() {
                             Propietario
                         </span>
                     </div>
-                    
-                    
-                    </div>
+                </div>
 
                 {/* Profile actions row */}
-                <div className="grid grid-cols-2 gap-2 mt-1">
+                <div className="grid grid-cols-2 gap-2 mt-0.5">
                     <button 
                         onClick={() => setShowDevicesModal(true)}
                         className="py-2 border border-slate-200 dark:border-slate-800 rounded-xl text-[10px] font-extrabold uppercase text-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800 transition flex items-center justify-center gap-1.5 cursor-pointer dark:text-slate-300"
@@ -1030,9 +1083,9 @@ function AppLayout() {
                         onClick={() => {
                             safeDispatchEvent('open-ai-quick-commands');
                         }}
-                        className="w-full mt-2.5 py-2 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-750 hover:to-indigo-850 text-white border border-indigo-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-500/10"
+                        className="w-full py-2 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-750 hover:to-indigo-850 text-white border border-indigo-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-indigo-500/10"
                     >
-                        <Sparkles size={11} className="text-amber-300 animate-pulse" />
+                        <Sparkles size={11} className="text-amber-300" />
                         Comandos Rápidos IA
                     </button>
                 )}
@@ -1042,7 +1095,7 @@ function AppLayout() {
                     <button
                         onClick={handlePwaPrimaryAction}
                         disabled={isUpdatingPwa}
-                        className="w-full mt-2.5 py-2 px-2.5 bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white border border-amber-400/40 rounded-xl text-[9.5px] font-black uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-amber-500/20 animate-pulse overflow-hidden"
+                        className="w-full py-2 px-2.5 bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white border border-amber-400/40 rounded-xl text-[9.5px] font-black uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-amber-500/20 overflow-hidden"
                         title="Nueva actualización detectada. Haz clic para actualizar a la última versión."
                     >
                         {isUpdatingPwa ? (
@@ -1052,7 +1105,7 @@ function AppLayout() {
                             </div>
                         ) : (
                             <>
-                                <Zap size={11} className="text-yellow-200 animate-bounce shrink-0" />
+                                <Zap size={11} className="text-yellow-200 shrink-0" />
                                 <span className="truncate">Actualizar App (v{pwaVersionInfo.latestVersion})</span>
                             </>
                         )}
@@ -1060,9 +1113,9 @@ function AppLayout() {
                 ) : !isPwaInstalled ? (
                     <button
                         onClick={handlePwaPrimaryAction}
-                        className="w-full mt-2.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white border border-emerald-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                        className="w-full py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white border border-emerald-500/20 rounded-xl text-[9.5px] font-extrabold uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                     >
-                        <Download size={11} className="animate-bounce" />
+                        <Download size={11} />
                         <span>Instalar App en PC / Celular</span>
                     </button>
                 ) : (
@@ -1088,13 +1141,13 @@ function AppLayout() {
     );
 
     const kioskSidebarContent = (
-        <div className="flex flex-col justify-between h-full bg-white dark:bg-[#0c111e] h-screen select-none border-r border-slate-200/60 dark:border-slate-800/40">
-            <div>
+        <div className="flex flex-col h-full bg-white dark:bg-[#0c111e] select-none border-r border-slate-200/60 dark:border-slate-800/40 overflow-hidden">
+            <div className="shrink-0">
                 {/* Header logo container */}
-                <div className="p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center justify-between">
+                <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800/60 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-amber-500 flex items-center justify-center text-white shadow-xl shadow-amber-500/15">
-                            <Store size={16} className="animate-pulse" />
+                        <div className="w-8 h-8 rounded-xl bg-amber-500 flex items-center justify-center text-white shadow-md shadow-amber-500/20">
+                            <Store size={16} />
                         </div>
                         <div className="flex flex-col">
                             <span className="font-sans font-black text-slate-800 dark:text-white text-base tracking-tight leading-none">Digital Store</span>
@@ -1104,7 +1157,7 @@ function AppLayout() {
                         </div>
                     </div>
                     {/* Header Kiosk Tools */}
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
                         <button
                             type="button"
                             onClick={toggleFullscreen}
@@ -1121,11 +1174,20 @@ function AppLayout() {
                         >
                             <ShieldCheck size={14} />
                         </button>
+                        <button
+                            type="button"
+                            onClick={toggleSidebar}
+                            className="hidden lg:flex w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 items-center justify-center text-slate-500 dark:text-slate-400 transition cursor-pointer"
+                            title="Colapsar barra lateral"
+                            aria-label="Colapsar barra lateral"
+                        >
+                            <PanelLeftClose size={14} />
+                        </button>
                     </div>
                 </div>
 
                 {/* Theme Switcher */}
-                <div className="px-4.5 py-2 mt-2.5">
+                <div className="px-4 py-2 mt-2">
                     <div className="relative flex p-1 bg-slate-100 dark:bg-[#070a10] rounded-2xl border border-slate-200/50 dark:border-slate-800/80 select-none">
                         <button
                             type="button"
@@ -1144,7 +1206,7 @@ function AppLayout() {
                                     transition={{ type: "spring", stiffness: 350, damping: 25 }}
                                 />
                             )}
-                            <Sun size={12} className="relative z-10 text-amber-500 animate-pulse" />
+                            <Sun size={12} className="relative z-10 text-amber-500" />
                             <span className="relative z-10">Claro</span>
                         </button>
                         <button
@@ -1154,7 +1216,7 @@ function AppLayout() {
                                 if (theme === 'rgb') setTheme('emerald');
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                darkMode && theme !== 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800'
+                                darkMode && theme !== 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                             }`}
                         >
                             {darkMode && theme !== 'rgb' && (
@@ -1174,7 +1236,7 @@ function AppLayout() {
                                 setDarkMode(true);
                             }}
                             className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-[10px] font-black uppercase tracking-wider rounded-xl transition cursor-pointer relative ${
-                                theme === 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800'
+                                theme === 'rgb' ? 'text-white' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                             }`}
                         >
                             {theme === 'rgb' && (
@@ -1184,32 +1246,32 @@ function AppLayout() {
                                     transition={{ type: "spring", stiffness: 350, damping: 25 }}
                                 />
                             )}
-                            <Sparkles size={11} className="relative z-10 text-pink-400 animate-pulse animate-bounce" />
-                            <span className="relative z-10 font-black tracking-widest text-shadow shadow-pink-500/50">Modo RGB</span>
+                            <Sparkles size={11} className={`relative z-10 ${theme === 'rgb' ? 'text-white' : 'text-pink-400'}`} />
+                            <span className="relative z-10 font-black tracking-widest">Modo RGB</span>
                         </button>
-                    </div>
-                </div>
-
-                {/* Categorized menu groups */}
-                <div className="flex flex-col gap-5 p-3.5 overflow-y-auto max-h-[75vh]">
-                    <div className="flex flex-col gap-1">
-                        <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4.5 mb-1.5 font-mono">Funciones</span>
-                        {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
-                        {canAccessPendingSales && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes', Clock)}
-                        {renderNavItem('cajas', 'Mi Caja', Landmark)}
-                        {renderNavItem('historial_ventas', 'Mis Ventas de Hoy', Receipt)}
-                        {renderNavItem('conteo_fisico', 'Conteo Físico', ClipboardCheck)}
                     </div>
                 </div>
             </div>
 
+            {/* Categorized menu groups */}
+            <div className="flex-1 min-h-0 flex flex-col gap-4 p-3.5 overflow-y-auto overscroll-contain touch-momentum">
+                <div className="flex flex-col gap-1">
+                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest px-4 mb-1 font-mono">Funciones</span>
+                    {renderNavItem('pos', 'Punto de Venta', ShoppingCart)}
+                    {canAccessPendingSales && renderNavItem('cuentas_por_cobrar', 'Ventas Pendientes', Clock)}
+                    {renderNavItem('cajas', 'Mi Caja', Landmark)}
+                    {renderNavItem('historial_ventas', 'Mis Ventas de Hoy', Receipt)}
+                    {renderNavItem('conteo_fisico', 'Conteo Físico', ClipboardCheck)}
+                </div>
+            </div>
+
             {/* User credentials log info and safe exit */}
-            <div className="p-3.5 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/15">
+            <div className="p-3.5 border-t border-slate-100 dark:border-slate-800/60 bg-slate-50/50 dark:bg-black/15 shrink-0">
                 {hasPwaUpdate && (
                     <button
                         onClick={handlePwaPrimaryAction}
                         disabled={isUpdatingPwa}
-                        className="w-full mb-3 py-2 px-2.5 bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white border border-amber-400/40 rounded-xl text-[9.5px] font-black uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md animate-pulse overflow-hidden"
+                        className="w-full mb-3 py-2 px-2.5 bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 hover:from-amber-600 hover:to-rose-600 text-white border border-amber-400/40 rounded-xl text-[9.5px] font-black uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md overflow-hidden"
                     >
                         {isUpdatingPwa ? (
                             <div className="flex items-center gap-1.5 max-w-full">
@@ -1218,7 +1280,7 @@ function AppLayout() {
                             </div>
                         ) : (
                             <>
-                                <Zap size={11} className="text-yellow-200 animate-bounce shrink-0" />
+                                <Zap size={11} className="text-yellow-200 shrink-0" />
                                 <span className="truncate">Actualizar a v{pwaVersionInfo.latestVersion}</span>
                             </>
                         )}
@@ -1292,15 +1354,25 @@ function AppLayout() {
     }
 
     return (
-        <div className={`flex h-screen w-full select-none ${darkMode ? 'dark bg-[#070a10] text-[#cacfd2]' : 'bg-neutral-50/40 text-slate-900'}`}>
+        <div className={`flex h-[100dvh] w-full overflow-hidden select-none ${darkMode ? 'dark bg-[#070a10] text-[#cacfd2]' : 'bg-neutral-50/40 text-slate-900'}`}>
             {mandatoryGatesOverlay}
-            
-            {/* Desktop and Tablet persistent sidebar drawer */}
-            <div className={`hidden md:block ${sidebarCollapsed ? 'w-[70px]' : 'w-[260px]'} h-full shrink-0 transition-all duration-200 z-30`}>
-                {isKioskLocked ? kioskSidebarContent : (sidebarCollapsed ? collapsedSidebarContent : sidebarContent)}
+
+            {/* Dedicated Compact Left Rail for short Mobile Landscape (< 768px width & <= 540px height) — preserves 100% vertical height and keeps Kiosk & Normal nav accessible */}
+            <div className="mobile-landscape-rail w-[58px] h-full shrink-0 z-30">
+                {isKioskLocked ? kioskCollapsedSidebarContent : collapsedSidebarContent}
             </div>
 
-            {/* Mobile Animated Dropdown Menu Panel (displayed downwards nicely) */}
+            {/* Tablet / Medium Horizontal Compact Rail (768px - 1023px) so POS catalog & tables always have generous horizontal room */}
+            <div className="hidden md:block lg:hidden w-[64px] h-full shrink-0 z-30">
+                {isKioskLocked ? kioskCollapsedSidebarContent : collapsedSidebarContent}
+            </div>
+            
+            {/* Desktop persistent collapsible sidebar drawer (>= 1024px) */}
+            <div className={`hidden lg:block ${sidebarCollapsed ? 'w-[68px]' : 'w-[252px]'} h-full shrink-0 transition-[width] duration-200 ease-out z-30`}>
+                {isKioskLocked ? (sidebarCollapsed ? kioskCollapsedSidebarContent : kioskSidebarContent) : (sidebarCollapsed ? collapsedSidebarContent : sidebarContent)}
+            </div>
+
+            {/* Mobile & Tablet Animated Menu Panel */}
             <AnimatePresence>
                 {!isKioskLocked && mobileSidebarOpen && (
                     <>
@@ -1311,18 +1383,18 @@ function AppLayout() {
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
                             transition={{ duration: 0.18 }}
-                            className="fixed inset-0 bg-slate-950/40 backdrop-blur-xs z-40 md:hidden"
+                            className="fixed inset-0 bg-slate-950/45 backdrop-blur-xs z-40 lg:hidden"
                             onClick={() => setMobileSidebarOpen(false)}
                         />
                         
-                        {/* Dropdown panel sliding downwards smoothly using compositor-only properties */}
+                        {/* Dropdown panel sliding smoothly using compositor-only properties */}
                         <motion.div 
                             key="dropdown-panel"
                             initial={{ opacity: 0, y: -16, scale: 0.98 }}
                             animate={{ opacity: 1, y: 0, scale: 1 }}
                             exit={{ opacity: 0, y: -12, scale: 0.98 }}
                             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                            className="fixed top-12 sm:top-14 left-0 right-0 z-40 bg-white dark:bg-[#0c111e]/98 border-b border-slate-200 dark:border-slate-850/90 shadow-2xl overflow-hidden md:hidden"
+                            className="fixed top-12 sm:top-14 md:top-3 md:left-[72px] md:right-auto md:w-[320px] md:rounded-2xl md:border left-0 right-0 z-40 bg-white dark:bg-[#0c111e]/98 border-b border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden lg:hidden"
                         >
                             <motion.div 
                                 initial="hidden"
@@ -1454,7 +1526,7 @@ function AppLayout() {
             </AnimatePresence>
 
             {/* Main body wrapper */}
-            <div className="flex-grow flex flex-col h-full overflow-hidden relative">
+            <div className="flex-grow flex-1 flex flex-col h-full min-w-0 overflow-hidden relative">
 
                 {/* Compact AI Studio-Style Non-Blocking Top Update Banner */}
                 <AnimatePresence>
@@ -1559,11 +1631,11 @@ function AppLayout() {
                     </div>
                 )}
 
-                {/* Mobile Top bar header */}
-                {!isKioskLocked && (<header className="md:hidden h-12 sm:h-14 landscape-compact-header bg-white dark:bg-[#0c111e] border-b border-slate-200/60 dark:border-slate-850/40 px-3 sm:px-4 flex items-center justify-between shrink-0 select-none z-[50] relative safe-area-top">
+                {/* Mobile Top bar header (portrait phones; hidden on short mobile landscape when left rail is active) */}
+                {!isKioskLocked && (<header className="md:hidden mobile-landscape-hide-chrome min-h-12 sm:min-h-14 py-1 bg-white dark:bg-[#0c111e] border-b border-slate-200/60 dark:border-slate-800/60 px-3 sm:px-4 flex items-center justify-between shrink-0 select-none z-[50] relative safe-area-top">
                     <button 
                         onClick={() => setMobileSidebarOpen(!mobileSidebarOpen)}
-                        className="p-2 text-slate-600 dark:text-slate-350 hover:bg-slate-50 dark:hover:bg-slate-850 rounded-xl cursor-pointer transition-colors duration-150 relative z-[60] touch-target"
+                        className="p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-xl cursor-pointer transition-colors duration-150 relative z-[60] touch-target flex items-center justify-center"
                         aria-label="Abrir menú"
                     >
                         <motion.div
@@ -1574,54 +1646,54 @@ function AppLayout() {
                         </motion.div>
                     </button>
                     
-                    <div className="flex items-center gap-2">
-                        <div className="w-6 h-6 rounded-lg bg-indigo-650 flex items-center justify-center text-white shadow-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                        <div className="w-6 h-6 rounded-lg bg-indigo-600 flex items-center justify-center text-white shadow-xs shrink-0">
                             <Sparkles size={11} />
                         </div>
-                        <span className="font-sans font-black text-slate-850 dark:text-white text-sm tracking-tight leading-none uppercase">GTR POS</span>
+                        <span className="font-sans font-black text-slate-800 dark:text-white text-sm tracking-tight leading-none uppercase truncate">GTR POS</span>
                         <OfflineStatusHUD variant="compact" />
                     </div>
 
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 shrink-0">
                         {hasPermission(user, 'access_ai') && (
                             <button 
                                 onClick={() => {
                                     safeDispatchEvent('open-ai-quick-commands');
                                 }}
-                                className="w-8 h-8 rounded-full bg-slate-50 dark:bg-[#070b13] border dark:border-slate-800/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 cursor-pointer hover:scale-105 transition-all shadow-sm touch-target"
+                                className="w-9 h-9 rounded-full bg-slate-50 dark:bg-[#070b13] border border-slate-200/70 dark:border-slate-800/80 flex items-center justify-center text-indigo-600 dark:text-indigo-400 cursor-pointer hover:scale-105 active:scale-95 transition-all shadow-xs"
                                 title="Llamar a la IA"
                                 aria-label="Llamar a la IA"
                             >
-                                <Sparkles size={13} className="text-indigo-500 animate-pulse" />
+                                <Sparkles size={13} className="text-indigo-500" />
                             </button>
                         )}
                         <button 
                             onClick={() => setDarkMode(!darkMode)}
-                            className="p-2 bg-slate-50 dark:bg-[#070b13] border dark:border-slate-800/80 rounded-xl text-slate-650 dark:text-slate-300 cursor-pointer touch-target"
+                            className="w-9 h-9 bg-slate-50 dark:bg-[#070b13] border border-slate-200/70 dark:border-slate-800/80 rounded-xl text-slate-600 dark:text-slate-300 cursor-pointer flex items-center justify-center active:scale-95 transition"
                             aria-label="Cambiar tema"
                         >
-                            {darkMode ? <Sun size={14} className="text-yellow-400" /> : <Moon size={14} />}
+                            {darkMode ? <Sun size={14} className="text-amber-400" /> : <Moon size={14} />}
                         </button>
                     </div>
                 </header>)}
 
                 {/* Banner de Notificación Administrativa para Control Físico Pendiente */}
                 {!isKioskLocked && (user?.role === 'admin' || user?.role === 'propietario' || user?.role === 'administrador' || user?.role === 'dueño' || user?.role === 'jefe') && inventoryLock?.activeCount?.status === 'completado' && view !== 'conteo_fisico' && (
-                    <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white px-4 py-2.5 flex items-center justify-between gap-3 shadow-md z-40 shrink-0 border-b border-amber-600/40 animate-in slide-in-from-top-2">
+                    <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white px-4 py-2 flex items-center justify-between gap-3 shadow-md z-40 shrink-0 border-b border-amber-600/40 animate-in slide-in-from-top-2">
                         <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
-                                <AlertTriangle size={18} className="text-white animate-bounce" />
+                            <div className="w-7 h-7 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                                <AlertTriangle size={15} className="text-white" />
                             </div>
                             <div className="truncate">
                                 <p className="text-xs font-black uppercase tracking-wide truncate flex items-center gap-2">
                                     <span>Control Físico #{inventoryLock.activeCount.id} Pendiente de Aprobación</span>
                                     {inventoryLock.diffCount !== undefined && inventoryLock.diffCount > 0 && (
-                                        <span className="px-1.5 py-0.2 bg-rose-900/60 text-white text-[9px] font-bold rounded">
+                                        <span className="px-1.5 py-0.5 bg-rose-900/60 text-white text-[9px] font-bold rounded">
                                             {inventoryLock.diffCount} variación(es)
                                         </span>
                                     )}
                                 </p>
-                                <p className="text-[10px] text-amber-100 font-medium truncate">
+                                <p className="text-[10px] text-amber-100 font-medium truncate hidden sm:block">
                                     El auditor ({inventoryLock.activeCount.auditor_name || 'Personal'}) concluyó el conteo ({inventoryLock.activeCount.store_name || 'Almacén'}). Revisa las variaciones para aprobar y liberar inventario.
                                 </p>
                             </div>
@@ -1630,25 +1702,29 @@ function AppLayout() {
                             <button
                                 type="button"
                                 onClick={() => setView('conteo_fisico')}
-                                className="px-3.5 py-1.5 bg-white text-amber-900 hover:bg-amber-50 rounded-xl text-[11px] font-black uppercase tracking-wider shadow-sm transition active:scale-95 cursor-pointer flex items-center gap-1.5"
+                                className="px-3 py-1.5 bg-white text-amber-900 hover:bg-amber-50 rounded-xl text-[10.5px] font-black uppercase tracking-wider shadow-sm transition active:scale-95 cursor-pointer flex items-center gap-1.5"
                             >
-                                <ClipboardCheck size={14} className="text-amber-700" />
-                                <span>Revisar y Conciliar</span>
+                                <ClipboardCheck size={13} className="text-amber-700" />
+                                <span>Revisar</span>
                             </button>
                         </div>
                     </div>
                 )}
 
-                {/* Main page view content display */}
-                <main className={`flex-grow flex-1 relative ${isKioskLocked ? 'pb-16 md:pb-0' : 'pb-14 md:pb-0 landscape-pb-0'} ${view === 'pos' ? 'overflow-hidden' : 'overflow-hidden'}`}>
+                {/* Main page view content display — single clean scroll ownership per view */}
+                <main className={`flex-grow flex-1 min-h-0 min-w-0 relative overflow-hidden ${isKioskLocked ? 'pb-16 md:pb-0 landscape-pb-0 mobile-landscape-main-pb' : 'pb-14 md:pb-0 landscape-pb-0 mobile-landscape-main-pb'}`}>
                     <AnimatePresence mode="wait">
                         <motion.div
                             key={view}
-                            initial={{ opacity: 0, y: 8 }}
+                            initial={{ opacity: 0, y: 6 }}
                             animate={{ opacity: 1, y: 0 }}
-                            exit={{ opacity: 0, y: -6 }}
+                            exit={{ opacity: 0, y: -4 }}
                             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                            className={`h-full w-full ${view === 'pos' ? 'overflow-hidden' : 'overflow-y-auto'}`}
+                            className={`h-full w-full min-h-0 min-w-0 ${
+                                ['pos', 'inicio', 'historial_ventas', 'cuentas_por_cobrar', 'ventas_pendientes', 'productos', 'inventario', 'reportes', 'cajas', 'departamentos', 'devoluciones', 'analisis'].includes(view)
+                                    ? 'overflow-hidden'
+                                    : 'overflow-y-auto overscroll-contain touch-momentum'
+                            }`}
                         >
                             <React.Suspense fallback={<LoadingViewFallback />}>
                                 {view === 'inicio' && (!isKioskLocked ? <InicioView /> : <POS />)}
@@ -1674,28 +1750,42 @@ function AppLayout() {
                     </AnimatePresence>
                 </main>
 
-                {/* Mobile Bottom Navigation Bar (Non-kiosk mobile phones) */}
+                {/* Mobile Bottom Navigation Bar (Non-kiosk mobile portrait phones) */}
                 {!isKioskLocked && (
-                    <nav className="md:hidden landscape-hide fixed bottom-0 left-0 right-0 h-14 bg-white/95 dark:bg-[#0c111e]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-850/80 flex justify-around items-center z-40 px-1 safe-area-bottom shadow-lg select-none">
+                    <nav className="md:hidden landscape-hide mobile-landscape-hide-chrome fixed bottom-0 left-0 right-0 min-h-14 bg-white/95 dark:bg-[#0c111e]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800/80 flex justify-around items-center z-40 px-1 pt-1 safe-area-bottom shadow-lg select-none">
                         <button
                             onClick={() => setView('inicio')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors cursor-pointer ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors active:scale-95 cursor-pointer ${
                                 view === 'inicio' 
                                     ? 'text-blue-600 dark:text-[#38bdf8] font-black' 
                                     : 'text-slate-500 dark:text-slate-400'
                             }`}
                         >
+                            {view === 'inicio' && (
+                                <motion.div
+                                    layoutId="mobile-bottom-active-bar"
+                                    className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <Home size={18} />
                             <span className="text-[9.5px] font-black uppercase tracking-tight">Inicio</span>
                         </button>
                         <button
                             onClick={() => setView('pos')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors cursor-pointer ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors active:scale-95 cursor-pointer ${
                                 view === 'pos' 
                                     ? 'text-blue-600 dark:text-[#38bdf8] font-black' 
                                     : 'text-slate-500 dark:text-slate-400'
                             }`}
                         >
+                            {view === 'pos' && (
+                                <motion.div
+                                    layoutId="mobile-bottom-active-bar"
+                                    className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <ShoppingCart size={18} />
                             <span className="text-[9.5px] font-black uppercase tracking-tight">Vender</span>
                         </button>
@@ -1707,12 +1797,19 @@ function AppLayout() {
                                     setView('historial_ventas');
                                 }
                             }}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors cursor-pointer ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors active:scale-95 cursor-pointer ${
                                 view === 'cuentas_por_cobrar' || view === 'ventas_pendientes' || view === 'historial_ventas'
                                     ? 'text-blue-600 dark:text-[#38bdf8] font-black' 
                                     : 'text-slate-500 dark:text-slate-400'
                             }`}
                         >
+                            {(view === 'cuentas_por_cobrar' || view === 'ventas_pendientes' || view === 'historial_ventas') && (
+                                <motion.div
+                                    layoutId="mobile-bottom-active-bar"
+                                    className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <Receipt size={18} />
                             <span className="text-[9.5px] font-black uppercase tracking-tight">Ventas/CxC</span>
                         </button>
@@ -1726,18 +1823,25 @@ function AppLayout() {
                                     setView('conteo_fisico');
                                 }
                             }}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors cursor-pointer ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target transition-colors active:scale-95 cursor-pointer ${
                                 view === 'productos' || view === 'inventario' || view === 'cajas' || view === 'conteo_fisico'
                                     ? 'text-blue-600 dark:text-[#38bdf8] font-black' 
                                     : 'text-slate-500 dark:text-slate-400'
                             }`}
                         >
+                            {(view === 'productos' || view === 'inventario' || view === 'cajas' || view === 'conteo_fisico') && (
+                                <motion.div
+                                    layoutId="mobile-bottom-active-bar"
+                                    className="absolute top-0 inset-x-3 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <PackageSearch size={18} />
                             <span className="text-[9.5px] font-black uppercase tracking-tight">Stock/Caja</span>
                         </button>
                         <button
                             onClick={() => setMobileSidebarOpen(true)}
-                            className="flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                            className="flex flex-col items-center justify-center gap-0.5 flex-1 h-full touch-target text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors active:scale-95 cursor-pointer"
                         >
                             <Menu size={18} />
                             <span className="text-[9.5px] font-black uppercase tracking-tight">Más</span>
@@ -1745,70 +1849,105 @@ function AppLayout() {
                     </nav>
                 )}
 
-                {/* Touch-optimized Bottom Navigation Bar for Kiosk Mobile */}
+                {/* Touch-optimized Bottom Navigation Bar for Kiosk Mobile Portrait */}
                 {isKioskLocked && (
-                    <div className="md:hidden landscape-hide fixed bottom-0 left-0 right-0 h-16 bg-white dark:bg-[#0c111e] border-t border-slate-200/80 dark:border-slate-800/80 flex justify-around items-center z-50 px-1 safe-area-bottom shadow-2xl select-none">
+                    <div className="md:hidden landscape-hide mobile-landscape-hide-chrome fixed bottom-0 left-0 right-0 min-h-16 bg-white/95 dark:bg-[#0c111e]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800/80 flex justify-around items-center z-50 px-1 pt-1 safe-area-bottom shadow-2xl select-none">
                         <button
                             onClick={() => setView('pos')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 transition-colors active:scale-95 touch-target ${
                                 view === 'pos' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
+                            {view === 'pos' && (
+                                <motion.div
+                                    layoutId="kiosk-bottom-active-bar"
+                                    className="absolute top-0 inset-x-2 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <ShoppingCart size={17} />
                             <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Ventas</span>
                         </button>
                         {canAccessPendingSales && (
                             <button
                                 onClick={() => setView('cuentas_por_cobrar')}
-                                className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                                className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 transition-colors active:scale-95 touch-target ${
                                     view === 'cuentas_por_cobrar' || view === 'ventas_pendientes'
                                         ? 'text-blue-600 dark:text-[#38bdf8]' 
                                         : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                                 }`}
                             >
+                                {(view === 'cuentas_por_cobrar' || view === 'ventas_pendientes') && (
+                                    <motion.div
+                                        layoutId="kiosk-bottom-active-bar"
+                                        className="absolute top-0 inset-x-2 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                        transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                    />
+                                )}
                                 <Clock size={17} />
                                 <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Pendient.</span>
                             </button>
                         )}
                         <button
                             onClick={() => setView('cajas')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 transition-colors active:scale-95 touch-target ${
                                 view === 'cajas' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
+                            {view === 'cajas' && (
+                                <motion.div
+                                    layoutId="kiosk-bottom-active-bar"
+                                    className="absolute top-0 inset-x-2 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <Landmark size={17} />
                             <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Mi Caja</span>
                         </button>
                         <button
                             onClick={() => setView('historial_ventas')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 transition-colors active:scale-95 touch-target ${
                                 view === 'historial_ventas' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
+                            {view === 'historial_ventas' && (
+                                <motion.div
+                                    layoutId="kiosk-bottom-active-bar"
+                                    className="absolute top-0 inset-x-2 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <Receipt size={17} />
                             <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Historial</span>
                         </button>
                         <button
                             onClick={() => setView('conteo_fisico')}
-                            className={`flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 transition-colors touch-target ${
+                            className={`relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 transition-colors active:scale-95 touch-target ${
                                 view === 'conteo_fisico' 
                                     ? 'text-blue-600 dark:text-[#38bdf8]' 
                                     : 'text-slate-500 dark:text-slate-400 hover:text-blue-500'
                             }`}
                         >
+                            {view === 'conteo_fisico' && (
+                                <motion.div
+                                    layoutId="kiosk-bottom-active-bar"
+                                    className="absolute top-0 inset-x-2 h-0.5 rounded-full bg-blue-600 dark:bg-[#38bdf8]"
+                                    transition={{ type: "spring", stiffness: 450, damping: 32 }}
+                                />
+                            )}
                             <ClipboardCheck size={17} />
                             <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Conteo</span>
                         </button>
                         <button
                             type="button"
                             onClick={() => setIsSupervisorModalOpen(true)}
-                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 text-amber-500 hover:text-amber-600 cursor-pointer touch-target"
+                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 text-amber-500 hover:text-amber-600 active:scale-95 transition-transform cursor-pointer touch-target"
                             title="Desbloqueo de Supervisor"
                         >
                             <ShieldCheck size={17} />
@@ -1816,7 +1955,7 @@ function AppLayout() {
                         </button>
                         <button
                             onClick={handleSafeLogout}
-                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 px-0.5 py-1 text-rose-500 hover:text-rose-600 cursor-pointer touch-target"
+                            className="flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 h-full px-0.5 py-1 text-rose-500 hover:text-rose-600 active:scale-95 transition-transform cursor-pointer touch-target"
                         >
                             <LogOut size={17} />
                             <span className="text-[8px] font-black uppercase tracking-tight truncate max-w-full">Salir</span>
@@ -1826,10 +1965,24 @@ function AppLayout() {
             </div>
 
             {/* Devices telemetry popup modal */}
+            <AnimatePresence>
             {showDevicesModal && (
-                <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-                    <div className="absolute inset-0 bg-slate-950/45 backdrop-blur-xs" onClick={() => setShowDevicesModal(false)}></div>
-                    <div className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 max-w-sm w-full relative z-10 flex flex-col gap-4 shadow-xl select-none">
+                <div key="devices-modal-root" className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.16 }}
+                        className="absolute inset-0 bg-slate-950/50 backdrop-blur-xs"
+                        onClick={() => setShowDevicesModal(false)}
+                    />
+                    <motion.div
+                        initial={{ opacity: 0, scale: 0.96, y: 8 }}
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.96, y: 6 }}
+                        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                        className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-200 dark:border-slate-800 p-6 max-w-sm w-full relative z-10 flex flex-col gap-4 shadow-2xl select-none"
+                    >
                         <div className="flex items-center gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800/60 text-indigo-500">
                             <Smartphone size={16} />
                             <h3 className="font-extrabold text-xs uppercase tracking-wider text-slate-800 dark:text-white">Dispositivos Vinculados</h3>
@@ -1913,13 +2066,14 @@ function AppLayout() {
 
                         <button 
                             onClick={() => setShowDevicesModal(false)}
-                            className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-extrabold rounded-xl uppercase transition cursor-pointer dark:bg-slate-900 dark:text-slate-350 mt-1"
+                            className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 active:scale-[0.985] text-slate-700 text-xs font-extrabold rounded-xl uppercase transition cursor-pointer dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 mt-1"
                         >
                             Cerrar
                         </button>
-                    </div>
+                    </motion.div>
                 </div>
             )}
+            </AnimatePresence>
 
             {/* S.I.T.A. Autonomous AI Test & Healing Pilot HUD */}
             <AnimatePresence>
