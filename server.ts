@@ -672,7 +672,7 @@ async function startServer() {
       }
 
       const userRole = String(user.role || '').toLowerCase();
-      if (!isKioskLockedRequest(req) && (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(user))) {
+      if (hasValidSupervisorToken(req) || (!isKioskLockedRequest(req) && (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(user)))) {
         return next();
       }
 
@@ -720,12 +720,13 @@ async function startServer() {
 
     if (isKioskLockedRequest(req)) {
       return res.status(403).json({
-        error: 'Operación bloqueada en Modo Kiosco: se requiere desbloqueo de supervisión administrativa para alterar inventario o sistema.'
+        error: 'Operación bloqueada en Modo Kiosco: se requiere desbloqueo de supervisión administrativa para alterar inventario o sistema.',
+        requiresSupervisor: true
       });
     }
 
     const userRole = String(user.role || '').toLowerCase();
-    if (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(user)) {
+    if (hasValidSupervisorToken(req) || userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(user)) {
       return next();
     }
 
@@ -2472,7 +2473,7 @@ Debes responder estrictamente usando el siguiente formato JSON. No incluyas otra
     next();
   });
 
-  app.post("/api/diagnose/gemini", async (req, res) => {
+  app.post("/api/diagnose/gemini", enforceAdmin, async (req, res) => {
     const { prompt, context } = req.body;
     try {
       // Gather live database metrics to give the AI real situational awareness
@@ -2529,7 +2530,7 @@ Cuando el usuario te pregunte o pida análisis, sugerencias de mejora o diagnós
   });
 
   // REST API: Live Functional Analysis & Proactive Suggestions
-  app.get("/api/diagnose/functional-analysis", async (req, res) => {
+  app.get("/api/diagnose/functional-analysis", enforceAdmin, async (req, res) => {
     try {
       // 1. Gather database state
       const pStats = db.prepare("SELECT count(*) as total, sum(stock) as stock, sum(case when stock <= stock_alarm then 1 else 0 end) as lowStock, sum(price_unit * stock) as totalValuation FROM products").get() as any;
@@ -2650,7 +2651,7 @@ Responde estrictamente con un objeto JSON válido según el esquema solicitado. 
   });
 
   // REST API: Deep IA Code Review Auditor
-  app.get("/api/diagnose/code-review", async (req, res) => {
+  app.get("/api/diagnose/code-review", enforceAdmin, async (req, res) => {
     try {
       const filesToScan = [
         "src/context/AppContext.tsx",
@@ -2749,7 +2750,7 @@ Responde estrictamente en formato JSON utilizando el esquema requerido. No uses 
   });
 
   // REST API: NEW Deep Full Web Integrity Auditor (Autonomously reviews all system views & endpoints)
-  app.get("/api/diagnose/full-web-audit", async (req, res) => {
+  app.get("/api/diagnose/full-web-audit", enforceAdmin, async (req, res) => {
     try {
       const viewsDir = path.join(process.cwd(), "src/views");
       const scannedViews: string[] = [];
@@ -2897,7 +2898,7 @@ Responde estrictamente en formato JSON utilizando el esquema de salida indicado,
     }
   });
 
-  app.get("/api/diagnose/system-check", (req, res) => {
+  app.get("/api/diagnose/system-check", enforceAdmin, (req, res) => {
     try {
       // 1. Check Product database metrics
       const productsCount = db.prepare("SELECT count(*) as count FROM products").get() as any;
@@ -2961,97 +2962,14 @@ Responde estrictamente en formato JSON utilizando el esquema de salida indicado,
     });
   });
 
-  app.post("/api/diagnose/apply-patch-legacy-disabled", enforceAdmin, async (req, res) => {
-    const { filePath, targetContent, replacementContent } = req.body;
-    if (!filePath || !targetContent || !replacementContent) {
-      return res.status(400).json({ error: "Faltan parámetros requeridos: filePath, targetContent, replacementContent" });
-    }
-
-    try {
-      const normalized = path.normalize(filePath).replace(/^[/\\]+/, '');
-      
-      // Sandbox constraint: Only permit modifying files inside the client src directory
-      const isAllowedSrc = normalized.startsWith('src/') || normalized.startsWith('src\\');
-      const ext = path.extname(normalized).toLowerCase();
-      const isAllowedExt = ['.ts', '.tsx', '.css', '.json'].includes(ext);
-      const isForbiddenFile = normalized.includes('.env') || normalized.includes('.git') || normalized.includes('node_modules') || normalized.includes('.db') || normalized.includes('.sqlite');
-
-      if (!isAllowedSrc || !isAllowedExt || isForbiddenFile) {
-        return res.status(403).json({ 
-          error: "Operación denegada por seguridad: Solo se permite aplicar parches en componentes de interfaz dentro del directorio 'src' (.ts, .tsx, .css)." 
-        });
-      }
-
-      const fullPath = path.resolve(process.cwd(), normalized);
-      const rootPath = path.resolve(process.cwd(), 'src');
-      if (!fullPath.startsWith(rootPath)) {
-        return res.status(403).json({ error: "Intento de escape de sandbox detectado." });
-      }
-
-      if (!fs.existsSync(fullPath)) {
-        return res.status(404).json({ error: `El archivo '${normalized}' no existe.` });
-      }
-
-      const originalContent = fs.readFileSync(fullPath, "utf-8");
-      
-      let patchSuccess = false;
-      let updatedContent = "";
-
-      if (originalContent.includes(targetContent)) {
-        updatedContent = originalContent.replace(targetContent, replacementContent);
-        patchSuccess = true;
-      } else {
-        // Fallback: try removing whitespace / trailing \r for matching
-        const cleanTarget = targetContent.trim().replace(/\r\n/g, "\n");
-        const cleanOriginal = originalContent.replace(/\r\n/g, "\n");
-        
-        if (cleanOriginal.includes(cleanTarget)) {
-          updatedContent = cleanOriginal.replace(cleanTarget, replacementContent.replace(/\r\n/g, "\n"));
-          patchSuccess = true;
-        }
-      }
-
-      if (!patchSuccess) {
-        return res.status(400).json({ 
-          error: "No se pudo encontrar el fragmento de código original ('Código / Sintaxis Defectuosa') exactamente dentro del archivo para aplicar el parche. Es posible que ya haya sido modificado o corregido." 
-        });
-      }
-
-      // Safe write back
-      fs.writeFileSync(fullPath, updatedContent, "utf-8");
-
-      // Audit patch application
-      try {
-        const user = (req as any).verifiedUser || {};
-        insertSystemAuditLog({
-          eventType: 'aplicacion_parche',
-          category: 'sistema',
-          module: 'diagnostico',
-          action: 'Aplicación de Parche de Código',
-          severity: 'critical',
-          entityType: 'archivo',
-          entityId: null,
-          entityName: normalized,
-          userId: user.id,
-          userName: user.username,
-          userRole: user.role,
-          reason: 'Parche aplicado desde consola de diagnóstico',
-          status: 'success'
-        });
-      } catch (auditErr: any) {
-        console.warn("[Audit Warning] Failed to log patch application:", auditErr.message);
-      }
-
-      res.json({ success: true, message: `El código de '${normalized}' ha sido parchado y guardado con éxito.` });
-
-    } catch (err: any) {
-      console.error("Error applying autonomous patch:", err);
-      res.status(500).json({ error: "No se pudo aplicar el parche autónomo: " + err.message });
-    }
+  app.post("/api/diagnose/apply-patch-legacy-disabled", enforceAdmin, async (_req, res) => {
+    return res.status(403).json({
+      error: "La modificación automática de código fuente está deshabilitada permanentemente por seguridad."
+    });
   });
 
   // REST API: Database Integrity Hashes & Physical Health (IndexedDB vs SQLite vs Server Verification)
-  app.get("/api/diagnose/database-integrity-hashes", async (req, res) => {
+  app.get("/api/diagnose/database-integrity-hashes", enforceAdmin, async (req, res) => {
     try {
       // 1. SQLite Physical Integrity Check
       const integrityCheckRows = db.prepare("PRAGMA integrity_check").all() as any[];
@@ -3062,21 +2980,15 @@ Responde estrictamente en formato JSON utilizando el esquema de salida indicado,
       const isQuickCheckOk = quickCheckRows.length === 1 && quickCheckRows[0]?.quick_check === 'ok';
       const fkViolations = fkCheckRows.length;
 
-      // File info
-      const candidatePaths = ['gtr_pos.db', 'database.sqlite', 'local_database.sqlite'];
+      // File info (strictly active database path — no legacy sqlite fallbacks)
+      const activeDbFullPath = path.resolve(process.cwd(), getActiveDbPath());
       let fileSizeBytes = 0;
       let lastModified = "";
-      let activeDbFile = "gtr_pos.db";
-      for (const p of candidatePaths) {
-        const full = path.resolve(process.cwd(), p);
-        if (fs.existsSync(full)) {
-          const st = fs.statSync(full);
-          if (st.size > fileSizeBytes) {
-            fileSizeBytes = st.size;
-            lastModified = st.mtime.toISOString();
-            activeDbFile = p;
-          }
-        }
+      const activeDbFile = path.basename(activeDbFullPath);
+      if (fs.existsSync(activeDbFullPath)) {
+        const st = fs.statSync(activeDbFullPath);
+        fileSizeBytes = st.size;
+        lastModified = st.mtime.toISOString();
       }
 
       // 2. Compute canonical table hashes for core business tables
@@ -3416,11 +3328,15 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
 
       const verifiedUser = (req as any).verifiedUser;
       const isKioskReq = isKioskLockedRequest(req);
-      const isAuthorizedCostViewer = !isKioskReq && !!(verifiedUser && (
+      const uRole = String(verifiedUser?.role || '').toLowerCase();
+      const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
+      const isFullAdmin = !isKioskReq && !!(verifiedUser && (
+        hasValidSupervisorToken(req) ||
         isMainAdmin(verifiedUser) ||
-        ['admin', 'administrador', 'propietario'].includes(String(verifiedUser.role || '').toLowerCase()) ||
-        (verifiedUser.permissions && (verifiedUser.permissions.view_costs || verifiedUser.permissions.view_purchase_prices))
+        ['admin', 'administrador', 'propietario'].includes(uRole)
       ));
+      const isAuthorizedCostViewer = !isKioskReq && (isFullAdmin || !!(userPerms.view_costs || userPerms.view_purchase_prices));
+      const canViewExactStock = !isKioskReq && (isFullAdmin || userPerms.view_inventory === true || userPerms.view_stock_available === true);
 
       const limit = req.query.limit ? Number(req.query.limit) : null;
       const offset = req.query.offset ? Number(req.query.offset) : 0;
@@ -3495,13 +3411,29 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           const reserved = reservedMap.get(Number(p.id)) || 0;
           const physical = Number(p.stock) || 0;
           const available = Math.max(0, physical - reserved);
-          const { price_cost, ...rest } = p;
+          const { price_cost, stock_alarm, ...rest } = p;
+          if (!canViewExactStock) {
+            const hasStock = available > 0;
+            return {
+              ...rest,
+              price_cost: null,
+              stock_alarm: null,
+              stock: hasStock ? 1 : 0,
+              stock_reserved: 0,
+              stock_available: hasStock ? 1 : 0,
+              in_stock: hasStock,
+              stock_hidden: true
+            };
+          }
           return {
             ...rest,
             price_cost: isAuthorizedCostViewer ? price_cost : null,
+            stock_alarm,
             stock: physical,
             stock_reserved: reserved,
-            stock_available: available
+            stock_available: available,
+            in_stock: available > 0,
+            stock_hidden: false
           };
         });
       };
@@ -8924,11 +8856,22 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             // P01: Dual stock validation (physical stock minus active reservations)
             const reservedQty = getReservedStock(item.product_id);
             const availableQty = Math.max(0, prodRow.stock - reservedQty);
+            const hideStockDetailsInSaleErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
             if (availableQty <= 0) {
-              throw new Error(`Venta rechazada: El producto "${prodRow.name}" no tiene stock disponible para venta inmediata (Físico: ${prodRow.stock}, Reservado: ${reservedQty}).`);
+              const stockErr = new Error(hideStockDetailsInSaleErr
+                ? `Venta rechazada: El producto "${prodRow.name}" no tiene stock disponible en este momento.`
+                : `Venta rechazada: El producto "${prodRow.name}" no tiene stock disponible para venta inmediata (Físico: ${prodRow.stock}, Reservado: ${reservedQty}).`
+              );
+              (stockErr as any).statusCode = 400;
+              throw stockErr;
             }
             if (safeQty > availableQty) {
-              throw new Error(`Venta rechazada: Stock insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado: ${reservedQty}, Disponible: ${availableQty}, Solicitado: ${safeQty}.`);
+              const stockErr = new Error(hideStockDetailsInSaleErr
+                ? `Venta rechazada: Stock disponible insuficiente para la cantidad solicitada de "${prodRow.name}".`
+                : `Venta rechazada: Stock insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado: ${reservedQty}, Disponible: ${availableQty}, Solicitado: ${safeQty}.`
+              );
+              (stockErr as any).statusCode = 400;
+              throw stockErr;
             }
 
             const currentCost = prodRow.price_cost || 0;
@@ -9240,6 +9183,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       if (e.message === 'CONFLICT_409' || e.statusCode === 409) {
         return res.status(409).json({ error: "Conflicto: la clave de operación ya fue utilizada con datos comerciales diferentes.", client_operation_id: clientOpId });
       }
+      if (e.statusCode === 400) {
+        return res.status(400).json({ error: e.message });
+      }
       if (e.statusCode === 503) {
         return res.status(503).json({ error: e.message, cloudDisconnected: true });
       }
@@ -9312,7 +9258,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-      const canManageCredits = isAdmin || userPerms.manage_credits === true;
+      const canManageCredits = isAdmin || hasValidSupervisorToken(req) || userPerms.manage_credits === true;
       if (!canManageCredits) {
         return res.status(403).json({ error: "No tienes autorización para consultar cuentas por cobrar." });
       }
@@ -9343,7 +9289,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const uRole = String(verifiedUser?.role || '').toLowerCase();
       const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
       const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-      const canManageCredits = isAdmin || userPerms.manage_credits === true;
+      const canManageCredits = isAdmin || hasValidSupervisorToken(req) || userPerms.manage_credits === true;
       if (!canManageCredits) {
         return res.status(403).json({ error: "No tienes autorización para consultar el historial de crédito." });
       }
@@ -9375,7 +9321,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
     const uRole = String(verifiedUser?.role || '').toLowerCase();
     const isAdmin = verifiedUser && (['admin', 'administrador', 'propietario'].includes(uRole) || isMainAdmin(verifiedUser));
     const userPerms = (typeof verifiedUser?.permissions === 'string' ? JSON.parse(verifiedUser?.permissions || '{}') : verifiedUser?.permissions) || {};
-    const canManageCredits = isAdmin || userPerms.manage_credits === true;
+    const canManageCredits = isAdmin || hasValidSupervisorToken(req) || userPerms.manage_credits === true;
     if (!canManageCredits) {
       return res.status(403).json({ error: "No tienes autorización para registrar abonos a cuentas por cobrar." });
     }
@@ -9849,8 +9795,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           const currentReserved = getReservedStock(pId);
           const netAvailable = Math.max(0, (Number(prodCheck.stock) || 0) - currentReserved);
           if (totalDemand > netAvailable) {
+            const hideStockDetailsInPendingErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
             return res.status(400).json({ 
-              error: `Stock disponible insuficiente para reservar "${prodCheck.name}". Disponible neto: ${netAvailable} (Físico: ${prodCheck.stock}, Reservado: ${currentReserved}), Demanda solicitada: ${totalDemand}. Si solo deseas cotizar sin apartar mercadería, desactiva "Reservar stock físico".` 
+              error: hideStockDetailsInPendingErr
+                ? `Stock disponible insuficiente para reservar la cantidad solicitada de "${prodCheck.name}". Si solo deseas cotizar sin apartar mercadería, desactiva "Reservar stock físico".`
+                : `Stock disponible insuficiente para reservar "${prodCheck.name}". Disponible neto: ${netAvailable} (Físico: ${prodCheck.stock}, Reservado: ${currentReserved}), Demanda solicitada: ${totalDemand}. Si solo deseas cotizar sin apartar mercadería, desactiva "Reservar stock físico".`
             });
           }
         }
@@ -9882,12 +9831,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         }
       }
       
+      const effectiveCreatorId = Number(verifiedUser?.id || 1);
       const atomicRes = await runAtomicCloudOperation({
         userContext: extractUserContext(req),
         clientOperationId: clientOpId,
+        watchSnapshots: safePaid > 0 ? { cashAccounts: [effectiveCreatorId] } : undefined,
         executeLocal: () => {
-          const { pendingSaleId, itemIds } = db.transaction(() => {
-            ensureSafeAutoincrementSequence(db, ['pending_sales', 'pending_sale_items', 'pending_sale_payments']);
+          const { pendingSaleId, itemIds, paymentIds, cashMovIds, cashAccId } = db.transaction(() => {
+            ensureSafeAutoincrementSequence(db, ['pending_sales', 'pending_sale_items', 'pending_sale_payments', 'cash_accounts', 'cash_movements']);
             const result = db.prepare(`
               INSERT INTO pending_sales (client_name, destination, client_phone, transport_company, total, discount, exchange_rate, currency, status, paid_amount, order_type, valid_until, reserve_stock, notes)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pendiente', ?, ?, ?, ?, ?)
@@ -9908,6 +9859,9 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             );
             const pendingSaleId = Number(result.lastInsertRowid);
             const itemIds: number[] = [];
+            const paymentIds: number[] = [];
+            const cashMovIds: number[] = [];
+            let cashAccId: number | null = null;
 
             const insertItem = db.prepare(`
               INSERT INTO pending_sale_items (pending_sale_id, product_id, quantity, price)
@@ -9921,6 +9875,36 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               itemIds.push(Number(iRes.lastInsertRowid));
             }
 
+            if (safePaid > 0) {
+              const initMethod = req.body.payment_method || 'Efectivo';
+              const payRow = db.prepare(`
+                INSERT INTO pending_sale_payments (pending_sale_id, amount, payment_method, user_id, notes)
+                VALUES (?, ?, ?, ?, ?)
+              `).run(pendingSaleId, safePaid, initMethod, effectiveCreatorId, 'Anticipo inicial al crear pedido pendiente');
+              if (payRow.lastInsertRowid) paymentIds.push(Number(payRow.lastInsertRowid));
+
+              const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(effectiveCreatorId) as any;
+              db.prepare(`
+                INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
+                VALUES (?, ?, 0.0)
+              `).run(effectiveCreatorId, sellerRow?.username || 'Cajero');
+
+              const paidInBs = safeCurrency === 'USD' ? (safePaid * currentRate) : safePaid;
+              const movRes = db.prepare(`
+                INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                VALUES (?, NULL, 'ingreso_manual', ?, ?, ?, 'pendiente', ?)
+              `).run(effectiveCreatorId, safePaid, safeCurrency, initMethod, `Anticipo pedido pendiente #${pendingSaleId} (${String(client_name).trim()})`);
+              if (movRes.lastInsertRowid) cashMovIds.push(Number(movRes.lastInsertRowid));
+
+              db.prepare(`
+                UPDATE cash_accounts
+                SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
+                WHERE seller_id = ?
+              `).run(paidInBs, effectiveCreatorId);
+              const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(effectiveCreatorId) as any;
+              cashAccId = accRow ? Number(accRow.id) : null;
+            }
+
             if (clientOpId) {
               const respBody = JSON.stringify({ success: true, pendingSaleId, itemIds });
               db.prepare(`
@@ -9929,15 +9913,20 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
               `).run(clientOpId, pendingHash, respBody, getBoliviaISOString());
             }
 
-            return { pendingSaleId, itemIds };
+            return { pendingSaleId, itemIds, paymentIds, cashMovIds, cashAccId };
           })();
+
+          const syncMap: Record<string, (string | number)[]> = {
+            pending_sales: [pendingSaleId],
+            pending_sale_items: itemIds,
+          };
+          if (paymentIds.length > 0) syncMap.pending_sale_payments = paymentIds;
+          if (cashMovIds.length > 0) syncMap.cash_movements = cashMovIds;
+          if (cashAccId) syncMap.cash_accounts = [cashAccId];
 
           return {
             response: { success: true, pendingSaleId, itemIds },
-            syncMap: {
-              pending_sales: [pendingSaleId],
-              pending_sale_items: itemIds,
-            },
+            syncMap,
             afterCommit: () => {
               if (shouldReserveStock === 1) {
                 incrementInventoryVersion();
@@ -10068,8 +10057,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           }
           const netAvailable = Math.max(0, (Number(prodCheck.stock) || 0) - Math.max(0, currentReserved - priorThisOrderQty));
           if (totalDemand > netAvailable) {
+            const hideStockDetailsInUpdErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
             return res.status(400).json({ 
-              error: `Stock disponible insuficiente para reservar "${prodCheck.name}". Disponible neto: ${netAvailable} (Físico: ${prodCheck.stock}, Reservado externo: ${Math.max(0, currentReserved - priorThisOrderQty)}), Demanda solicitada: ${totalDemand}.` 
+              error: hideStockDetailsInUpdErr
+                ? `Stock disponible insuficiente para reservar la cantidad solicitada de "${prodCheck.name}".`
+                : `Stock disponible insuficiente para reservar "${prodCheck.name}". Disponible neto: ${netAvailable} (Físico: ${prodCheck.stock}, Reservado externo: ${Math.max(0, currentReserved - priorThisOrderQty)}), Demanda solicitada: ${totalDemand}.` 
             });
           }
         }
@@ -10396,10 +10388,14 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
       const newPaidAmount = Math.min(totalAmount, Math.round((paidAmount + actualAccepted) * 100) / 100);
       const newRemainingAmount = Math.max(0, Math.round((totalAmount - newPaidAmount) * 100) / 100);
       
+      const saleCurr = sale.currency || 'BOB';
+      const saleRate = Number(sale.exchange_rate || 6.96) > 0 ? Number(sale.exchange_rate || 6.96) : 6.96;
+      const actualAcceptedInBs = saleCurr === 'USD' ? (actualAccepted * saleRate) : actualAccepted;
+
       const atomicRes = await runAtomicCloudOperation({
         userContext: extractUserContext(req),
         clientOperationId: effectiveClientOpId,
-        watchSnapshots: { pendingSales: [Number(id)] },
+        watchSnapshots: { pendingSales: [Number(id)], cashAccounts: [effectiveOperatorId] },
         executeLocal: () => {
           const txPendingPay = db.transaction(() => {
             if (effectiveClientOpId) {
@@ -10413,13 +10409,58 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
                 return { ...JSON.parse(existingOp.response_body), isDuplicate: true };
               }
             }
-            ensureSafeAutoincrementSequence(db, ['pending_sale_payments']);
+            ensureSafeAutoincrementSequence(db, ['pending_sale_payments', 'cash_accounts', 'cash_movements']);
 
             db.prepare(`UPDATE pending_sales SET paid_amount = ? WHERE id = ?`).run(newPaidAmount, id);
             const payRes = db.prepare(`
               INSERT INTO pending_sale_payments (pending_sale_id, amount, payment_method, user_id, notes)
               VALUES (?, ?, ?, ?, ?)
             `).run(id, actualAccepted, payment_method || 'Efectivo', effectiveOperatorId, notes || 'Abono registrado');
+
+            const sellerRow = db.prepare('SELECT username FROM users WHERE id = ?').get(effectiveOperatorId) as any;
+            db.prepare(`
+              INSERT OR IGNORE INTO cash_accounts (seller_id, seller_username, current_balance)
+              VALUES (?, ?, 0.0)
+            `).run(effectiveOperatorId, sellerRow?.username || 'Cajero');
+
+            const cashMovIds: number[] = [];
+            if (payment_method === 'Mixto') {
+              const splitCheck = validateSplitPayment(req.body?.split_payment, actualAccepted, saleCurr);
+              if (!splitCheck.valid) {
+                const splitErr = new Error(splitCheck.error || "Desglose de pago Mixto inválido.");
+                (splitErr as any).statusCode = 400;
+                throw splitErr;
+              }
+              const { cashAmount: splitCash, qrAmount: splitQr } = splitCheck;
+              const currSym = saleCurr === 'USD' ? '$' : 'Bs.';
+              if (splitCash > 0) {
+                const rCash = db.prepare(`
+                  INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                  VALUES (?, NULL, 'ingreso_manual', ?, ?, 'Efectivo', 'pendiente', ?)
+                `).run(effectiveOperatorId, splitCash, saleCurr, notes ? `${notes} (Abono Pedido #${id} Efectivo: ${currSym} ${splitCash.toFixed(2)})` : `Abono pedido pendiente #${id} (Efectivo Mixto: ${currSym} ${splitCash.toFixed(2)})`);
+                if (rCash.lastInsertRowid) cashMovIds.push(Number(rCash.lastInsertRowid));
+              }
+              if (splitQr > 0) {
+                const rQr = db.prepare(`
+                  INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                  VALUES (?, NULL, 'ingreso_manual', ?, ?, 'Transferencia', 'pendiente', ?)
+                `).run(effectiveOperatorId, splitQr, saleCurr, notes ? `${notes} (Abono Pedido #${id} QR: ${currSym} ${splitQr.toFixed(2)})` : `Abono pedido pendiente #${id} (QR Mixto: ${currSym} ${splitQr.toFixed(2)})`);
+                if (rQr.lastInsertRowid) cashMovIds.push(Number(rQr.lastInsertRowid));
+              }
+            } else {
+              const rMov = db.prepare(`
+                INSERT INTO cash_movements (seller_id, sale_id, type, amount, currency, payment_method, status, notes)
+                VALUES (?, NULL, 'ingreso_manual', ?, ?, ?, 'pendiente', ?)
+              `).run(effectiveOperatorId, actualAccepted, saleCurr, payment_method || 'Efectivo', notes || `Abono pedido pendiente #${id} (${sale.client_name || 'Cliente'})`);
+              if (rMov.lastInsertRowid) cashMovIds.push(Number(rMov.lastInsertRowid));
+            }
+
+            db.prepare(`
+              UPDATE cash_accounts
+              SET current_balance = current_balance + ?, updated_at = CURRENT_TIMESTAMP
+              WHERE seller_id = ?
+            `).run(actualAcceptedInBs, effectiveOperatorId);
+            const accRow = db.prepare('SELECT id FROM cash_accounts WHERE seller_id = ?').get(effectiveOperatorId) as any;
 
             const resBody = { success: true, actualPayment: actualAccepted, newPaidAmount, newRemainingAmount };
             if (effectiveClientOpId) {
@@ -10428,7 +10469,7 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
                 VALUES (?, 'pending_payment', ?, ?, 'completed', ?)
               `).run(effectiveClientOpId, pendingPayHash, JSON.stringify(resBody), getBoliviaISOString());
             }
-            return { ...resBody, paymentId: payRes.lastInsertRowid, isDuplicate: false };
+            return { ...resBody, paymentId: payRes.lastInsertRowid, cashMovIds, cashAccId: accRow ? Number(accRow.id) : null, isDuplicate: false };
           })();
 
           if ((txPendingPay as any).isDuplicate) {
@@ -10439,14 +10480,18 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             };
           }
 
-          const { paymentId, isDuplicate: _dup, ...responsePayload } = txPendingPay as any;
+          const { paymentId, cashMovIds, cashAccId, isDuplicate: _dup, ...responsePayload } = txPendingPay as any;
+
+          const syncMap: Record<string, (string | number)[]> = {
+            pending_sales: [id],
+            pending_sale_payments: paymentId ? [paymentId] : [],
+          };
+          if (cashMovIds && cashMovIds.length > 0) syncMap.cash_movements = cashMovIds;
+          if (cashAccId) syncMap.cash_accounts = [cashAccId];
 
           return {
             response: responsePayload,
-            syncMap: {
-              pending_sales: [id],
-              pending_sale_payments: paymentId ? [paymentId] : [],
-            },
+            syncMap,
           };
         },
       });
@@ -10455,8 +10500,6 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         return res.status(200).json(atomicRes.response);
       }
 
-      const saleRate = Number(sale.exchange_rate || 6.96) > 0 ? Number(sale.exchange_rate || 6.96) : 6.96;
-      const saleCurr = sale.currency || 'BOB';
       const remOrderBob = saleCurr === 'USD' ? Number((newRemainingAmount * saleRate).toFixed(2)) : newRemainingAmount;
 
       notifyAdminsOfSaleEvent({
@@ -10628,8 +10671,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
         const reservedByOthers = Math.max(0, totalReservedAll - ownReservedQty);
         const netAvailableForThisOrder = Math.max(0, (Number(prodRow.stock) || 0) - reservedByOthers);
         if (totalOrderQty > netAvailableForThisOrder) {
+          const hideStockDetailsInFinPreErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
           return res.status(400).json({
-            error: `Venta rechazada: Stock disponible insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado por otros pedidos: ${reservedByOthers}, Disponible para este cobro: ${netAvailableForThisOrder}, Solicitado: ${totalOrderQty}.`
+            error: hideStockDetailsInFinPreErr
+              ? `Venta rechazada: Stock disponible insuficiente para completar la cantidad solicitada de "${prodRow.name}".`
+              : `Venta rechazada: Stock disponible insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado por otros pedidos: ${reservedByOthers}, Disponible para este cobro: ${netAvailableForThisOrder}, Solicitado: ${totalOrderQty}.`
           });
         }
       }
@@ -10721,7 +10767,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
           const reservedByOthers = Math.max(0, totalReservedAll - ownReservedQty);
           const netAvailableForThisOrder = Math.max(0, (Number(prodRow.stock) || 0) - reservedByOthers);
           if (totalOrderQty > netAvailableForThisOrder) {
-            const stockErr = new Error(`Venta rechazada: Stock disponible insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado por otros pedidos: ${reservedByOthers}, Disponible: ${netAvailableForThisOrder}, Solicitado: ${totalOrderQty}.`);
+            const hideStockDetailsInFinLockErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
+            const stockErr = new Error(hideStockDetailsInFinLockErr
+              ? `Venta rechazada: Stock disponible insuficiente para completar la cantidad solicitada de "${prodRow.name}".`
+              : `Venta rechazada: Stock disponible insuficiente para "${prodRow.name}". Físico: ${prodRow.stock}, Reservado por otros pedidos: ${reservedByOthers}, Disponible: ${netAvailableForThisOrder}, Solicitado: ${totalOrderQty}.`
+            );
             (stockErr as any).statusCode = 400;
             throw stockErr;
           }
@@ -10757,7 +10807,11 @@ Debes responder estrictamente en formato JSON sin preámbulos, markdown duplicad
             throw new Error(`El producto con ID ${item.product_id} no existe en el inventario.`);
           }
           if (prodRow.stock <= 0 || item.quantity > prodRow.stock) {
-            const stErr = new Error(`Venta rechazada: Stock insuficiente para "${prodRow.name}". Disponible: ${prodRow.stock} unidades, Solicitado: ${item.quantity}.`);
+            const hideStockDetailsInFinErr = isKioskLockedRequest(req) || (!isAdmin && userPerms.view_inventory !== true && userPerms.view_stock_available !== true);
+            const stErr = new Error(hideStockDetailsInFinErr
+              ? `Venta rechazada: Stock disponible insuficiente para completar la cantidad solicitada de "${prodRow.name}".`
+              : `Venta rechazada: Stock insuficiente para "${prodRow.name}". Disponible: ${prodRow.stock} unidades, Solicitado: ${item.quantity}.`
+            );
             (stErr as any).statusCode = 400;
             throw stErr;
           }
@@ -12677,7 +12731,7 @@ DIRECTIVAS CRÍTICAS:
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+    const isAdmin = hasValidSupervisorToken(req) || uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
 
     if (!isAdmin) {
       return res.status(403).json({ error: "No autorizado. Solo administradores pueden cerrar cajas." });
@@ -13326,7 +13380,7 @@ DIRECTIVAS CRÍTICAS:
         return res.status(401).json({ error: "Sesión requerida." });
       }
       const uRole = String(verifiedUser.role || '').toLowerCase();
-      const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+      const isAdmin = hasValidSupervisorToken(req) || uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
       if (!isAdmin) {
         return res.status(403).json({ error: "No autorizado. Solo administradores pueden solicitar recuentos de discrepancias." });
       }
@@ -13414,7 +13468,7 @@ DIRECTIVAS CRÍTICAS:
       }
       const isKioskReq = isKioskLockedRequest(req);
       const uRole = String(verifiedUser.role || '').toLowerCase();
-      const isAdmin = !isKioskReq && (uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
+      const isAdmin = !isKioskReq && (hasValidSupervisorToken(req) || uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser));
 
       if (clientOperationId) {
         const existingOp = db.prepare('SELECT response_body FROM processed_operations WHERE client_operation_id = ?').get(String(clientOperationId)) as any;
@@ -13938,6 +13992,7 @@ DIRECTIVAS CRÍTICAS:
         let pendingQrBs = 0;
         let pendingOtherBs = 0;
         let pendingTicketsCount = 0;
+        const countedSaleIds = new Set<number>();
 
         for (const m of pendingMovs) {
           const rate = Number(m.sale_exchange_rate || currentRate) || 6.96;
@@ -13946,7 +14001,17 @@ DIRECTIVAS CRÍTICAS:
           const amtInBs = m.currency === 'USD' ? (signedAmt * rate) : signedAmt;
           const methodLower = String(m.payment_method || 'Efectivo').toLowerCase();
 
-          if (m.type === 'venta') pendingTicketsCount++;
+          if (m.type === 'venta') {
+            const sId = m.sale_id !== null && m.sale_id !== undefined ? Number(m.sale_id) : null;
+            if (sId !== null && Number.isFinite(sId)) {
+              if (!countedSaleIds.has(sId)) {
+                countedSaleIds.add(sId);
+                pendingTicketsCount++;
+              }
+            } else {
+              pendingTicketsCount++;
+            }
+          }
 
           if (methodLower === 'efectivo') {
             pendingCashBs += amtInBs;
@@ -14065,7 +14130,7 @@ DIRECTIVAS CRÍTICAS:
       return res.status(401).json({ error: "Sesión requerida." });
     }
     const uRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
+    const isAdmin = hasValidSupervisorToken(req) || uRole === 'admin' || uRole === 'administrador' || uRole === 'propietario' || isMainAdmin(verifiedUser);
 
     if (!isAdmin) {
       return res.status(403).json({ error: "Acceso denegado: Solo el administrador o propietario puede liquidar o resetear cuentas de caja." });
@@ -14315,7 +14380,7 @@ DIRECTIVAS CRÍTICAS:
     }
     const isKioskReq = isKioskLockedRequest(req);
     const userRole = String(verifiedUser.role || '').toLowerCase();
-    const isAdmin = !isKioskReq && (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(verifiedUser));
+    const isAdmin = hasValidSupervisorToken(req) || (!isKioskReq && (userRole === 'admin' || userRole === 'administrador' || userRole === 'propietario' || isMainAdmin(verifiedUser)));
     if (!isAdmin && Number(verifiedUser.id) !== sellerId) {
       return res.status(403).json({ error: "No tienes autorización para realizar ajustes en la cuenta de caja de otro vendedor." });
     }

@@ -65,7 +65,7 @@ export function InicioView() {
         fetchStats();
     }, []);
 
-    const lowStockCount = products.filter(p => p.stock <= p.stock_alarm).length;
+    const lowStockCount = products.filter(p => !p.stock_hidden && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm).length;
     const totalItemsInStock = products.reduce((acc, p) => acc + p.stock, 0);
 
     const formatCurrency = (val: number) => new Intl.NumberFormat('es-BO', { style: 'currency', currency: 'BOB' }).format(val);

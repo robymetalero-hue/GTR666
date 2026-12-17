@@ -52,7 +52,8 @@ const POSSearchInput = React.memo(({
     isSearching,
     suggestions = [],
     onSelectSuggestion,
-    exchangeRate = 6.96
+    exchangeRate = 6.96,
+    hideExactStock = false
 }: { 
     onSearchChange: (val: string) => void, 
     onEnter: (val: string) => void, 
@@ -60,7 +61,8 @@ const POSSearchInput = React.memo(({
     isSearching: boolean,
     suggestions?: Product[],
     onSelectSuggestion?: (prod: Product) => void,
-    exchangeRate?: number
+    exchangeRate?: number,
+    hideExactStock?: boolean
 }) => {
     const [localVal, setLocalVal] = useState(initialValue);
     const [showSuggestions, setShowSuggestions] = useState(false);
@@ -218,9 +220,15 @@ const POSSearchInput = React.memo(({
                                     </div>
                                     <div className="flex items-center gap-3 mt-0.5 text-[11px] text-slate-400">
                                         {prod.sku && <span>SKU: {prod.sku}</span>}
-                                        <span className={prod.stock > 0 ? "text-emerald-500 font-semibold" : "text-rose-500 font-bold"}>
-                                            Stock: {prod.stock}
-                                        </span>
+                                        {hideExactStock || prod.stock_hidden ? (
+                                            <span className={(prod.in_stock ?? prod.stock > 0) ? "text-emerald-500 font-semibold" : "text-rose-500 font-bold"}>
+                                                {(prod.in_stock ?? prod.stock > 0) ? "Disponible" : "Agotado"}
+                                            </span>
+                                        ) : (
+                                            <span className={prod.stock > 0 ? "text-emerald-500 font-semibold" : "text-rose-500 font-bold"}>
+                                                Stock: {prod.stock}
+                                            </span>
+                                        )}
                                     </div>
                                 </div>
                                 <div className="text-right shrink-0 flex items-center gap-2">
@@ -268,23 +276,42 @@ export default function POS() {
     const catalogScroll = useElasticScroll(true);
     const cartScroll = useElasticScroll(true);
 
+    const canViewExactStock = !isKioskLocked && (
+        user?.role === 'admin' ||
+        user?.role === 'propietario' ||
+        hasPermission(user, 'view_inventory') ||
+        hasPermission(user, 'view_stock_available')
+    );
+    const canViewProductCosts = !isKioskLocked && (
+        user?.role === 'admin' ||
+        user?.role === 'propietario' ||
+        hasPermission(user, 'view_costs') ||
+        hasPermission(user, 'view_purchase_prices')
+    );
+
     const addToCart = (product: any, quantity: number = 1): boolean => {
         const existingInCart = cart.find((item: any) => item.id === product.id);
         const currentQty = existingInCart ? existingInCart.cartQuantity : 0;
         const targetQty = currentQty + quantity;
+        const isStockHidden = Boolean(product.stock_hidden) || !canViewExactStock;
         const availableStock = product.stock_available !== undefined && product.stock_available !== null
             ? Number(product.stock_available)
             : Number(product.stock || 0);
         const reservedStock = Number(product.stock_reserved || 0);
+        const hasAnyStock = product.in_stock !== undefined ? Boolean(product.in_stock) : availableStock > 0;
 
         if (quantity > 0) {
-            if (availableStock <= 0) {
+            if (!hasAnyStock || availableStock <= 0) {
                 triggerVibrate([50, 50, 50]);
-                const reserveHint = reservedStock > 0 ? ` (${reservedStock} reservadas en pedidos activos)` : '';
-                showNotification(`⚠️ El artículo "${product.name}" no tiene stock disponible (0 unidades libres${reserveHint}).`, 'error');
+                if (isStockHidden) {
+                    showNotification(`⚠️ El artículo "${product.name}" está agotado en este momento.`, 'error');
+                } else {
+                    const reserveHint = reservedStock > 0 ? ` (${reservedStock} reservadas en pedidos activos)` : '';
+                    showNotification(`⚠️ El artículo "${product.name}" no tiene stock disponible (0 unidades libres${reserveHint}).`, 'error');
+                }
                 return false;
             }
-            if (targetQty > availableStock) {
+            if (!isStockHidden && targetQty > availableStock) {
                 triggerVibrate([50, 50, 50]);
                 const reserveHint = reservedStock > 0 ? ` (${reservedStock} reservadas)` : '';
                 showNotification(`⚠️ No es posible agregar más unidades. El stock disponible de "${product.name}" es de ${availableStock} unidades libres${reserveHint} (ya tienes ${currentQty} en el carrito).`, 'error');
@@ -299,16 +326,20 @@ export default function POS() {
     const updateCartItemQuantity = (productId: number, qty: number) => {
         const product = products.find((p: any) => p.id === productId);
         if (product && qty > 0) {
+            const isStockHidden = Boolean(product.stock_hidden) || !canViewExactStock;
             const availableStock = product.stock_available !== undefined && product.stock_available !== null
                 ? Number(product.stock_available)
                 : Number(product.stock || 0);
-            if (availableStock <= 0) {
+            const hasAnyStock = product.in_stock !== undefined ? Boolean(product.in_stock) : availableStock > 0;
+            if (!hasAnyStock || availableStock <= 0) {
                 triggerVibrate([50, 50, 50]);
-                showNotification(`⚠️ El artículo "${product.name}" no tiene stock disponible (0 unidades libres).`, 'error');
+                showNotification(isStockHidden
+                    ? `⚠️ El artículo "${product.name}" está agotado en este momento.`
+                    : `⚠️ El artículo "${product.name}" no tiene stock disponible (0 unidades libres).`, 'error');
                 rawUpdateCartItemQuantity(productId, 0);
                 return;
             }
-            if (qty > availableStock) {
+            if (!isStockHidden && qty > availableStock) {
                 triggerVibrate([50, 50, 50]);
                 showNotification(`⚠️ No es posible establecer esa cantidad. El stock disponible de "${product.name}" es de ${availableStock} unidades libres.`, 'error');
                 rawUpdateCartItemQuantity(productId, availableStock);
@@ -1614,12 +1645,12 @@ export default function POS() {
     const categories = React.useMemo(() => {
         const uniqueCats = Array.from(new Set(products.map(p => p.category ? p.category.trim() : "")));
         const list = ["Todos", "★ Favoritos", ...uniqueCats.filter(cat => cat !== "")];
-        const hasLowStock = products.some(p => p.stock <= p.stock_alarm);
+        const hasLowStock = canViewExactStock && products.some(p => !p.stock_hidden && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm);
         if (hasLowStock) {
             list.push("⚠️ Bajo Stock");
         }
         return list;
-    }, [products]);
+    }, [products, canViewExactStock]);
 
     // Filter Products based on search & category with memoization
     const filtered = React.useMemo(() => {
@@ -1632,7 +1663,7 @@ export default function POS() {
             } else if (categoryFilter === "★ Favoritos") {
                 matchesCategory = favorites.includes(p.id);
             } else if (categoryFilter === "⚠️ Bajo Stock") {
-                matchesCategory = p.stock <= p.stock_alarm;
+                matchesCategory = canViewExactStock && !p.stock_hidden && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm;
             } else {
                 matchesCategory = p.category === categoryFilter;
             }
@@ -1640,7 +1671,7 @@ export default function POS() {
         });
         
         return filterAndRankProducts(categoryMatched, query);
-    }, [products, debouncedSearch, selectedCategory, favorites]);
+    }, [products, debouncedSearch, selectedCategory, favorites, canViewExactStock]);
 
     // Reset visible catalog limit on search/category change
     React.useEffect(() => {
@@ -1732,7 +1763,10 @@ export default function POS() {
         if (cart.length === 0) return;
         if (isCheckoutProcessing) return;
 
-        if (methodToUse === 'Crédito' && isKioskLocked) {
+        const hasRuntimeSupervisorToken = typeof window !== 'undefined' && Boolean((window as any).__gtrSupervisorToken);
+        const effectiveKioskLocked = isKioskLocked && !hasRuntimeSupervisorToken;
+
+        if (methodToUse === 'Crédito' && effectiveKioskLocked) {
             requestSupervisorAuth("Autorizar venta al Crédito (Cuentas por Cobrar)", () => {
                 setPaymentMethod('Crédito');
             });
@@ -1804,12 +1838,13 @@ export default function POS() {
             try {
                 const authToken = typeof localStorage !== 'undefined' ? localStorage.getItem('auth_token') : null;
                 const supervisorToken = typeof window !== 'undefined' ? (window as any).__gtrSupervisorToken : null;
+                const liveKioskLocked = isKioskLocked && !supervisorToken;
                 const saleHeaders: Record<string, string> = {
                     'Content-Type': 'application/json',
                     'x-pos-checkout': 'true',
-                    'x-kiosk-locked': isKioskLocked ? 'true' : 'false',
+                    'x-kiosk-locked': liveKioskLocked ? 'true' : 'false',
                     'x-user-id': String(user?.id || 1),
-                    'x-user-role': String(isKioskLocked ? 'vendedor' : (user?.role || 'vendedor')),
+                    'x-user-role': String(liveKioskLocked ? 'vendedor' : (user?.role || 'vendedor')),
                     'x-user-username': String(user?.username || 'Cajero')
                 };
                 if (authToken) {
@@ -2803,7 +2838,7 @@ export default function POS() {
                                                         </span>
                                                     )}
                                                 </div>
-                                                {Number(item.price_cost) > 0 && activePriceBs < (Number(item.price_cost) * (exchangeRate || 6.96)) - 0.05 && (
+                                                {canViewProductCosts && Number(item.price_cost) > 0 && activePriceBs < (Number(item.price_cost) * (exchangeRate || 6.96)) - 0.05 && (
                                                     <span className="mt-0.5 inline-block text-[8px] font-black text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-1 py-0.5 leading-tight">
                                                         ⚠️ Bajo costo (Costo: Bs. {(Number(item.price_cost) * (exchangeRate || 6.96)).toFixed(2)})
                                                     </span>
@@ -3322,6 +3357,7 @@ export default function POS() {
                                         addToCart(prod);
                                     }}
                                     exchangeRate={exchangeRate}
+                                    hideExactStock={!canViewExactStock}
                                 />
                             </div>
                             <button 
@@ -3475,7 +3511,9 @@ export default function POS() {
                 >
                     <AnimatePresence >
                         {visibleProducts.map(p => {
-                            const lowStock = p.stock <= p.stock_alarm;
+                            const hideExactStock = !canViewExactStock || Boolean(p.stock_hidden);
+                            const isInStock = p.in_stock !== undefined ? Boolean(p.in_stock) : Number(p.stock || 0) > 0;
+                            const lowStock = !hideExactStock && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm;
                             const itemInCart = cart.find(c => c.id === p.id);
                             const qtyInCart = itemInCart ? itemInCart.cartQuantity : 0;
 
@@ -3548,11 +3586,19 @@ export default function POS() {
                                         <div className="flex items-center gap-3 sm:gap-4.5 shrink-0">
                                             {/* Stock tracker */}
                                             <div className="flex flex-col text-right justify-center">
-                                                <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">STOCK</span>
-                                                <span className={`text-[10px] sm:text-[11px] font-mono font-bold ${lowStock ? "text-rose-500 font-extrabold" : "text-slate-600 dark:text-slate-400"}`}>
-                                                    {p.stock} u
-                                                    {lowStock && <span className="ml-1 text-[8px] font-black text-rose-500 bg-rose-500/10 px-1 rounded">MÍN</span>}
+                                                <span className="text-[8px] font-bold text-slate-400 uppercase tracking-widest">
+                                                    {hideExactStock ? 'ESTADO' : 'STOCK'}
                                                 </span>
+                                                {hideExactStock ? (
+                                                    <span className={`text-[9.5px] font-black uppercase ${isInStock ? "text-emerald-600 dark:text-emerald-400" : "text-rose-500"}`}>
+                                                        {isInStock ? 'Disponible' : 'Agotado'}
+                                                    </span>
+                                                ) : (
+                                                    <span className={`text-[10px] sm:text-[11px] font-mono font-bold ${lowStock ? "text-rose-500 font-extrabold" : "text-slate-600 dark:text-slate-400"}`}>
+                                                        {p.stock} u
+                                                        {lowStock && <span className="ml-1 text-[8px] font-black text-rose-500 bg-rose-500/10 px-1 rounded">MÍN</span>}
+                                                    </span>
+                                                )}
                                             </div>
 
                                             {/* Pricing column */}
@@ -3639,6 +3685,10 @@ export default function POS() {
                                                 {qtyInCart > 0 ? (
                                                     <span className="font-black text-indigo-600 bg-indigo-50 dark:text-indigo-400 dark:bg-indigo-950/60 px-1.5 py-0.2 rounded-full text-[8.5px] whitespace-nowrap">
                                                         {qtyInCart} u
+                                                    </span>
+                                                ) : hideExactStock ? (
+                                                    <span className={`text-[7.5px] font-black px-1.5 py-0.2 rounded whitespace-nowrap ${isInStock ? 'text-emerald-600 bg-emerald-500/10 dark:text-emerald-400' : 'text-rose-500 bg-rose-500/10'}`}>
+                                                        {isInStock ? 'DISP' : 'AGOTADO'}
                                                     </span>
                                                 ) : lowStock ? (
                                                     <span className="text-[7.5px] font-black text-rose-500 bg-rose-500/10 px-1.5 py-0.2 rounded whitespace-nowrap">
@@ -3773,6 +3823,10 @@ export default function POS() {
                                                 {qtyInCart > 0 ? (
                                                     <span className="text-[9.5px] font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800/50 px-2 py-0.5 rounded-full whitespace-nowrap">
                                                         {qtyInCart} en carrito
+                                                    </span>
+                                                ) : hideExactStock ? (
+                                                    <span className={`text-[8.5px] font-black px-2 py-0.5 rounded-full whitespace-nowrap border ${isInStock ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/50' : 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/50'}`}>
+                                                        {isInStock ? 'Disponible' : 'Agotado'}
                                                     </span>
                                                 ) : lowStock ? (
                                                     <span className="text-[8.5px] font-black text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 px-2 py-0.5 rounded-full whitespace-nowrap">
@@ -4073,7 +4127,7 @@ export default function POS() {
 
                                     <div className="p-3 bg-indigo-50/20 dark:bg-indigo-950/20 rounded-xl border border-indigo-500/10">
                                         <span className="text-[9px] text-indigo-500 font-extrabold uppercase tracking-widest block mb-1">Precios en POS</span>
-                                        <div className={`grid ${user?.role === 'admin' ? 'grid-cols-3' : 'grid-cols-2'} gap-2 text-center text-[10px] font-bold`}>
+                                        <div className={`grid ${canViewProductCosts && sideDetailProduct.price_cost !== null ? 'grid-cols-3' : 'grid-cols-2'} gap-2 text-center text-[10px] font-bold`}>
                                             <div className="p-2 bg-white/60 dark:bg-black/20 rounded-lg">
                                                 <span className="text-[8px] text-slate-450 uppercase tracking-widest block">Unitario</span>
                                                 <span className="text-indigo-600 dark:text-indigo-400">Bs. {roundBs(sideDetailProduct.price_unit * exchangeRate).toFixed(2)}</span>
@@ -4082,7 +4136,7 @@ export default function POS() {
                                                 <span className="text-[8px] text-slate-400 uppercase tracking-widest block">Mayorista</span>
                                                 <span className="text-slate-600 dark:text-slate-300">Bs. {roundBs(sideDetailProduct.price_bulk * exchangeRate).toFixed(2)}</span>
                                             </div>
-                                            {user?.role === 'admin' && (
+                                            {canViewProductCosts && sideDetailProduct.price_cost !== null && (
                                                 <div className="p-2 bg-white/60 dark:bg-black/20 rounded-lg">
                                                     <span className="text-[8px] text-slate-400 uppercase tracking-widest block">Costo</span>
                                                     <span className="text-slate-400 dark:text-slate-500">Bs. {roundBs(sideDetailProduct.price_cost * exchangeRate).toFixed(2)}</span>
@@ -4092,10 +4146,18 @@ export default function POS() {
                                     </div>
 
                                     <div className="p-3 bg-slate-50/50 dark:bg-[#0d1221]/30 rounded-xl border dark:border-slate-800/55 flex justify-between items-center text-[11px] font-bold">
-                                        <span className="text-[9px] text-slate-500 dark:text-slate-400 font-black uppercase tracking-widest">Existencias</span>
-                                        <span className={`px-2.5 py-0.5 text-[10px] font-mono font-black rounded-lg ${sideDetailProduct.stock <= sideDetailProduct.stock_alarm ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/30 dark:text-rose-400' : 'bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400'}`}>
-                                            {sideDetailProduct.stock} u disponibles
+                                        <span className="text-[9px] text-slate-500 dark:text-slate-400 font-black uppercase tracking-widest">
+                                            {(!canViewExactStock || sideDetailProduct.stock_hidden) ? 'Disponibilidad' : 'Existencias'}
                                         </span>
+                                        {(!canViewExactStock || sideDetailProduct.stock_hidden) ? (
+                                            <span className={`px-2.5 py-0.5 text-[10px] font-black rounded-lg ${(sideDetailProduct.in_stock ?? sideDetailProduct.stock > 0) ? 'bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400' : 'bg-rose-100 text-rose-700 dark:bg-rose-950/30 dark:text-rose-400'}`}>
+                                                {(sideDetailProduct.in_stock ?? sideDetailProduct.stock > 0) ? 'Disponible' : 'Agotado'}
+                                            </span>
+                                        ) : (
+                                            <span className={`px-2.5 py-0.5 text-[10px] font-mono font-black rounded-lg ${sideDetailProduct.stock_alarm !== null && sideDetailProduct.stock <= sideDetailProduct.stock_alarm ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/30 dark:text-rose-400' : 'bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400'}`}>
+                                                {sideDetailProduct.stock} u disponibles
+                                            </span>
+                                        )}
                                     </div>
                                 </div>
                             </div>

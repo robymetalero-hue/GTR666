@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 
 export default function LowStockNotificationSystem() {
-    const { products, fetchProducts, user } = useAppContext();
+    const { products, fetchProducts, user, isKioskLocked } = useAppContext();
     const [isExpanded, setIsExpanded] = useState(false);
     const [restockingId, setRestockingId] = useState<number | null>(null);
     const [restockQty, setRestockQty] = useState<string>('');
@@ -17,10 +17,10 @@ export default function LowStockNotificationSystem() {
     const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
     // Filter low stock items: current stock <= stock_alarm
-    const lowStockItems = products.filter(p => p.stock <= p.stock_alarm);
+    const lowStockItems = products.filter(p => !p.stock_hidden && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm);
     
-    // Only display warning badge / panel for Administrator
-    if (user?.role !== 'admin') {
+    // Only display warning badge / panel for Administrator outside Kiosk Mode
+    if (user?.role !== 'admin' || isKioskLocked) {
         return null;
     }
 

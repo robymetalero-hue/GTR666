@@ -25,7 +25,11 @@ export interface Product {
     price_unit: number; // Precio detalle
     price_bulk: number; // Precio mayorista
     price_cost: number; // Precio costo
-    stock_alarm: number;
+    stock_alarm: number | null;
+    stock_available?: number;
+    stock_reserved?: number;
+    in_stock?: boolean;
+    stock_hidden?: boolean;
     image?: string | null;
 }
 

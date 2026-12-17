@@ -185,7 +185,7 @@ function AppLayout() {
             await setUser(null);
         }
     };
-    const lowStockCount = products ? products.filter(p => p.stock <= p.stock_alarm).length : 0;
+    const lowStockCount = products ? products.filter(p => !p.stock_hidden && p.stock_alarm !== null && p.stock_alarm !== undefined && p.stock <= p.stock_alarm).length : 0;
     const [localWorkers, setLocalWorkers] = useState<any[]>([]);
     const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {

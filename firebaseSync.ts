@@ -263,20 +263,34 @@ export function isServerCloudHydrated(): boolean {
   return isCloudHydrated || isCurrentContextSandbox();
 }
 
+function parseNormalizedTimestampMs(raw: any): number {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (!s) return 0;
+  // SQLite CURRENT_TIMESTAMP format 'YYYY-MM-DD HH:MM:SS' has no timezone and is stored in UTC
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+    const ms = new Date(s.replace(' ', 'T') + 'Z').getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  const ms = new Date(s).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export async function ensureCloudHydrated(timeoutMs: number = 6000): Promise<void> {
   if (isCloudHydrated || isCurrentContextSandbox() || !firestore || checkQuota()) {
     return;
   }
+  let hasLocalData = false;
   try {
     const prodCount = (db.prepare("SELECT COUNT(*) as count FROM products").get() as any)?.count || 0;
     const salesCount = (db.prepare("SELECT COUNT(*) as count FROM sales").get() as any)?.count || 0;
-    if (prodCount > 0 || salesCount > 0) {
-      isCloudHydrated = true;
-      return;
-    }
+    hasLocalData = prodCount > 0 || salesCount > 0;
   } catch (_) {}
   if (!initialCloudHydrationPromise) {
-    initialCloudHydrationPromise = pullFirestoreToLocal(true).finally(() => {
+    // Empty local DB -> full initial hydrate (forceOverwrite = true).
+    // Pre-populated local DB -> non-destructive merge pull (forceOverwrite = false) so newer Cloud
+    // sales, stock arrivals, audit logs, and product stock from other instances are always synced on boot.
+    initialCloudHydrationPromise = pullFirestoreToLocal(!hasLocalData).finally(() => {
       isCloudHydrated = true;
     });
   }
@@ -428,11 +442,98 @@ export async function syncUsersFromFirestore(options?: { force?: boolean; timeou
 }
 
 /**
- * Disabled automatic pre-mutation overwrites from remote snapshots:
- * Stock and price changes may only be performed by explicit, audited human operations.
+ * Lightweight, strictly monotonic pre-mutation refresh for specific products from Cloud Firestore.
+ * Prevents multi-instance stale-stock overwrites by pulling ONLY the targeted product docs and
+ * updating local SQLite ONLY when Cloud Firestore has a strictly newer `updated_at` timestamp
+ * and valid non-negative stock. Never downgrades or zeroes newer local mutations.
  */
-export async function syncSpecificProductsFromCloud(_productIds: number[]): Promise<void> {
-  return;
+export async function syncSpecificProductsFromCloud(productIds: number[]): Promise<void> {
+  if (!firestore || checkQuota() || !Array.isArray(productIds) || productIds.length === 0) {
+    return;
+  }
+  const uniqueIds = Array.from(
+    new Set(productIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
+  ).slice(0, 50);
+  if (uniqueIds.length === 0) {
+    return;
+  }
+
+  const isSandboxCtx = isCurrentContextSandbox();
+  try {
+    const targetCollection = getCollectionName('products');
+    assertEnvironmentDatabaseIsolation(isSandboxCtx, targetCollection);
+    await ensureServerAuth();
+    if (!authAuthenticated) {
+      return;
+    }
+
+    const fetchAll = Promise.all(
+      uniqueIds.map(async (pid) => {
+        try {
+          const snap = await getDoc(doc(firestore, targetCollection, String(pid)));
+          return snap.exists() ? { pid, data: snap.data() } : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const timeoutGuard = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
+    const results = await Promise.race([fetchAll, timeoutGuard]);
+    if (!results) return;
+
+    const validResults = results.filter((r): r is { pid: number; data: any } => Boolean(r && r.data));
+    if (validResults.length === 0) return;
+
+    let deletedIdsSet = new Set<string>();
+    try {
+      const deletedRows = db.prepare("SELECT record_id FROM deleted_records WHERE table_name = 'products'").all() as any[];
+      deletedIdsSet = new Set(deletedRows.map((r) => String(r.record_id)));
+    } catch (_) {}
+
+    const syncTx = db.transaction(() => {
+      for (const { pid, data } of validResults) {
+        if (deletedIdsSet.has(String(pid))) continue;
+        if (!validateRemoteFirestoreDocument('products', data, String(pid))) continue;
+
+        const remoteStock = Number(data.stock);
+        if (!Number.isFinite(remoteStock) || remoteStock < 0) continue;
+
+        const remoteUpdatedMs = parseNormalizedTimestampMs(data.updated_at);
+        if (remoteUpdatedMs <= 0) continue;
+
+        const localProd = db.prepare('SELECT id, name, category, sku, stock, price_unit, price_bulk, price_cost, stock_alarm, image, updated_at FROM products WHERE id = ?').get(pid) as any;
+        if (!localProd) continue;
+
+        const localUpdatedMs = parseNormalizedTimestampMs(localProd.updated_at);
+        // Strictly monotonic: only adopt remote cloud state if remote updated_at is strictly newer than local
+        if (remoteUpdatedMs > localUpdatedMs) {
+          const nextName = (typeof data.name === 'string' && data.name.trim()) ? data.name : localProd.name;
+          const nextCategory = (typeof data.category === 'string' && data.category.trim()) ? data.category : localProd.category;
+          const nextPriceUnit = Number.isFinite(Number(data.price_unit)) && Number(data.price_unit) >= 0 ? Number(data.price_unit) : Number(localProd.price_unit ?? 0);
+          const nextPriceBulk = Number.isFinite(Number(data.price_bulk)) && Number(data.price_bulk) >= 0 ? Number(data.price_bulk) : Number(localProd.price_bulk ?? 0);
+          const nextPriceCost = Number.isFinite(Number(data.price_cost)) && Number(data.price_cost) >= 0 ? Number(data.price_cost) : Number(localProd.price_cost ?? 0);
+          const nextAlarm = Number.isFinite(Number(data.stock_alarm)) && Number(data.stock_alarm) >= 0 ? Number(data.stock_alarm) : Number(localProd.stock_alarm ?? 5);
+          const nextUpdatedAt = String(data.updated_at);
+
+          db.prepare(
+            'UPDATE products SET name = ?, category = ?, stock = ?, price_unit = ?, price_bulk = ?, price_cost = ?, stock_alarm = ?, updated_at = ? WHERE id = ?'
+          ).run(nextName, nextCategory, remoteStock, nextPriceUnit, nextPriceBulk, nextPriceCost, nextAlarm, nextUpdatedAt, pid);
+
+          try {
+            const refreshedRow = db.prepare('SELECT * FROM products WHERE id = ?').get(pid) as any;
+            if (refreshedRow) {
+              const pulledDigest = computeCanonicalRecordDigest('products', refreshedRow);
+              lastSyncedDigestCache.set(`${targetCollection}:${pid}`, pulledDigest);
+            }
+          } catch (_) {}
+        }
+      }
+    });
+
+    syncTx();
+  } catch (err: any) {
+    handleSyncError(err, '[Sync Specific Products]:');
+  }
 }
 
 // List of tables that are append-only to avoid full collection scans & rewrites on sync
@@ -1660,19 +1761,6 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
               }
             }
 
-            const parseNormalizedTimestampMs = (raw: any): number => {
-              if (!raw) return 0;
-              const s = String(raw).trim();
-              if (!s) return 0;
-              // SQLite CURRENT_TIMESTAMP format 'YYYY-MM-DD HH:MM:SS' has no timezone and is stored in UTC
-              if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
-                const ms = new Date(s.replace(' ', 'T') + 'Z').getTime();
-                return Number.isFinite(ms) ? ms : 0;
-              }
-              const ms = new Date(s).getTime();
-              return Number.isFinite(ms) ? ms : 0;
-            };
-
             if (table === 'products' && data.id !== undefined) {
               try {
                 const prodIdNum = Number(data.id);
@@ -1684,23 +1772,10 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                 const localUpdated = parseNormalizedTimestampMs(localUpdatedStr);
                 const remoteUpdated = parseNormalizedTimestampMs(data.updated_at);
 
-                // Never overwrite existing local product stock during routine background/fast pull
-                if (!forceOverwrite && localProd) {
-                  if (localStock !== undefined) {
-                    data.stock = localStock;
-                  }
-                  if (localUpdated > 0 && (remoteUpdated === 0 || localUpdated >= remoteUpdated)) {
-                    data.name = localProd.name;
-                    data.category = localProd.category;
-                    data.sku = localProd.sku;
-                    data.price_unit = Number(localProd.price_unit ?? data.price_unit ?? 0);
-                    data.price_bulk = Number(localProd.price_bulk ?? data.price_bulk ?? 0);
-                    data.price_cost = Number(localProd.price_cost ?? data.price_cost ?? 0);
-                    data.stock_alarm = Number(localProd.stock_alarm ?? data.stock_alarm ?? 5);
-                    if (localProd.image !== undefined) data.image = localProd.image;
-                    if (localUpdatedStr) data.updated_at = localUpdatedStr;
-                  }
-                } else if (localProd && localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated)) {
+                // Strict monotonic timestamp resolution:
+                // - Keep local product & stock whenever local updated_at >= remote updated_at (or remote has no timestamp)
+                // - Adopt newer remote product & stock when remote updated_at > local updated_at and remoteStock is valid (>= 0)
+                if (localProd && (remoteUpdated === 0 || (localUpdated > 0 && localUpdated >= remoteUpdated))) {
                   data.name = localProd.name;
                   data.category = localProd.category;
                   data.sku = localProd.sku;
@@ -1711,7 +1786,7 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                   data.stock_alarm = Number(localProd.stock_alarm ?? data.stock_alarm ?? 5);
                   if (localProd.image !== undefined) data.image = localProd.image;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;
-                } else if (!isNaN(remoteStock)) {
+                } else if (!isNaN(remoteStock) && remoteStock >= 0) {
                   data.stock = remoteStock;
                 } else if (localStock !== undefined) {
                   data.stock = localStock;
@@ -1755,15 +1830,13 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                   (entry: any) => entry?.netCash && entry.netCash[String(sellerIdNum)] !== undefined
                 );
 
-                // Never overwrite existing local cash balance during routine pull
-                if (!forceOverwrite && localBal !== undefined && !isNaN(localBal)) {
+                // Strict monotonic timestamp & settlement resolution for cash drawers
+                if (localSettleMs > remoteSettleMs && localBal !== undefined && !isNaN(localBal)) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;
-                } else if (localSettleMs > remoteSettleMs && localBal !== undefined && !isNaN(localBal)) {
-                  data.current_balance = localBal;
-                  if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
-                  if (localUpdatedStr) data.updated_at = localUpdatedStr;
+                } else if (remoteSettleMs > localSettleMs && !isNaN(remoteBal)) {
+                  data.current_balance = remoteBal;
                 } else if (remediatedInThisPull.sellers.has(sellerIdNum) && localBal !== undefined && !isNaN(localBal)) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
@@ -1772,7 +1845,7 @@ export async function pullFirestoreToLocal(forceOverwrite: boolean = false) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;
-                } else if (localUpdated > 0 && (remoteUpdated === 0 || localUpdated > remoteUpdated) && localBal !== undefined && !isNaN(localBal)) {
+                } else if (localBal !== undefined && !isNaN(localBal) && (remoteUpdated === 0 || (localUpdated > 0 && localUpdated >= remoteUpdated))) {
                   data.current_balance = localBal;
                   if (localLastSettleStr) data.last_settlement_at = localLastSettleStr;
                   if (localUpdatedStr) data.updated_at = localUpdatedStr;

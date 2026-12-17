@@ -45,8 +45,8 @@ interface PaymentHistory {
 }
 
 export default function CuentasPorCobrarView() {
-    const { user, exchangeRate, clients, fetchClients, receiptTemplate, fetchProducts, isKioskLocked, requestSupervisorAuth } = useAppContext();
-    const canManageCredits = !isKioskLocked && hasPermission(user, 'manage_credits');
+    const { user, exchangeRate, clients, fetchClients, receiptTemplate, fetchProducts, isKioskLocked, isSupervisorUnlocked, requestSupervisorAuth } = useAppContext();
+    const canManageCredits = isSupervisorUnlocked || (!isKioskLocked && hasPermission(user, 'manage_credits'));
     const canEditPending = hasPermission(user, 'edit_pending_sales');
     const canCompletePending = hasPermission(user, 'complete_pending_sales');
     const canDeletePending = hasPermission(user, 'delete_pending_sales');
