@@ -1533,6 +1533,7 @@ export default function POS() {
         };
 
         const handleStockLimitHit = (e: any) => {
+            if (!canViewExactStock) return;
             const { name, stock } = e.detail || {};
             showNotification(`Stock límite: "${name}" se limitó a su stock disponible de ${stock} unidades.`, 'error');
         };

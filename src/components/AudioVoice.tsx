@@ -617,8 +617,9 @@ export default function AudioVoice() {
             
             const target = findBestProductMatch(productsRef.current, matchName) as any;
             if (target) {
-                if (target.stock <= 0) {
-                    const msgVal = `Lo siento, el producto "${target.name}" está agotado (0 unidades en stock).`;
+                const isTargetStockHidden = Boolean(target.stock_hidden) || Boolean((window as any).__gtrIsKioskLocked);
+                if (target.in_stock === false || (!isTargetStockHidden && target.stock <= 0) || (isTargetStockHidden && target.stock <= 0)) {
+                    const msgVal = `Lo siento, el producto "${target.name}" está agotado en este momento.`;
                     setTranscript(msgVal);
                     setMessages(prev => [...prev, {
                         id: genUniqueId('sys_err_stock'),
@@ -633,11 +634,11 @@ export default function AudioVoice() {
                 let targetQty = qty;
                 let stockWarning = false;
                 
-                // Calculate current quantity in cart to check aggregate limit
+                // Calculate current quantity in cart to check aggregate limit (skip client clamp when exact stock is hidden)
                 const currentCartItem = cartRef.current.find(item => item.id === target.id);
                 const currentInCart = currentCartItem ? currentCartItem.cartQuantity : 0;
                 
-                if (currentInCart + qty > target.stock) {
+                if (!isTargetStockHidden && currentInCart + qty > target.stock) {
                     targetQty = target.stock - currentInCart;
                     stockWarning = true;
                 }
@@ -858,8 +859,9 @@ export default function AudioVoice() {
             if (cartItem) {
                 let targetQty = Number(payload.quantity);
                 if (!isNaN(targetQty) && targetQty >= 0) {
+                    const isItemStockHidden = Boolean(cartItem.stock_hidden) || Boolean((window as any).__gtrIsKioskLocked);
                     let stockWarning = false;
-                    if (targetQty > cartItem.stock) {
+                    if (!isItemStockHidden && targetQty > cartItem.stock) {
                         targetQty = cartItem.stock;
                         stockWarning = true;
                     }
@@ -887,10 +889,14 @@ export default function AudioVoice() {
                 if (targetProd) {
                     let targetQty = Number(payload.quantity);
                     if (!isNaN(targetQty) && targetQty >= 0) {
+                        const isProdStockHidden = Boolean(targetProd.stock_hidden) || Boolean((window as any).__gtrIsKioskLocked);
                         let stockWarning = false;
-                        if (targetQty > targetProd.stock) {
+                        if (!isProdStockHidden && targetQty > targetProd.stock) {
                             targetQty = targetProd.stock;
                             stockWarning = true;
+                        }
+                        if (isProdStockHidden && (targetProd.in_stock === false || targetProd.stock <= 0)) {
+                            targetQty = 0;
                         }
                         
                         if (targetQty <= 0) {

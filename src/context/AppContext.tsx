@@ -1605,11 +1605,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
     };
 
-    // STRICT ITEM CONSOLIDATION & QUANTITY ADDITION RULE (WITH STOCK LEVEL LITERALLY BOUNDED BY AVAILABLE STOCK)
+    // STRICT ITEM CONSOLIDATION & QUANTITY ADDITION RULE
+    // When stock_hidden is true (Kiosk Mode / restricted seller), do NOT clamp quantity to the redacted 1-unit flag;
+    // allow multi-unit sales and let the server enforce exact physical stock atomically on checkout.
     const addToCart = (product: Product, quantity: number = 1) => {
+        const latestProd = products.find(p => p.id === product.id) as any;
+        const isStockHidden = Boolean((product as any).stock_hidden) || Boolean(latestProd?.stock_hidden) || Boolean((window as any).__gtrIsKioskLocked);
         const availableStock = (product as any).stock_available !== undefined && (product as any).stock_available !== null
             ? Number((product as any).stock_available)
             : Number(product.stock || 0);
+        const hasAnyStock = (product as any).in_stock !== undefined
+            ? Boolean((product as any).in_stock)
+            : (latestProd?.in_stock !== undefined ? Boolean(latestProd.in_stock) : availableStock > 0);
         setCart(prev => {
             const existing = prev.find(item => item.id === product.id);
             if (existing) {
@@ -1617,7 +1624,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (newQuantity <= 0) {
                     return prev.filter(item => item.id !== product.id);
                 }
-                if (newQuantity > availableStock) {
+                if (!isStockHidden && newQuantity > availableStock) {
                     newQuantity = availableStock;
                     setTimeout(() => {
                         safeDispatchEvent('stockLimitHit', { 
@@ -1632,8 +1639,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 );
             }
             if (quantity <= 0) return prev;
+            if (!hasAnyStock) return prev;
             let finalQty = quantity;
-            if (finalQty > availableStock) {
+            if (!isStockHidden && finalQty > availableStock) {
                 finalQty = availableStock;
                 setTimeout(() => {
                     safeDispatchEvent('stockLimitHit', { 
@@ -1647,14 +1655,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const updateCartItemQuantity = (productId: number, qty: number) => {
+        const latestProd = products.find(p => p.id === productId) as any;
         setCart(prev => {
             return prev.map(item => {
                 if (item.id === productId) {
+                    const isStockHidden = Boolean((item as any).stock_hidden) || Boolean(latestProd?.stock_hidden) || Boolean((window as any).__gtrIsKioskLocked);
                     const availableStock = (item as any).stock_available !== undefined && (item as any).stock_available !== null
                         ? Number((item as any).stock_available)
                         : Number(item.stock || 0);
                     let finalQty = isNaN(qty) ? 0 : Math.max(0, qty);
-                    if (finalQty > availableStock) {
+                    if (!isStockHidden && finalQty > availableStock) {
                         finalQty = availableStock;
                         setTimeout(() => {
                             safeDispatchEvent('stockLimitHit', { 
