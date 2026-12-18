@@ -1,4 +1,5 @@
 import type { ReceiptTemplate } from '../types';
+import { getDirectPrinterConfig, tryDirectThermalPrint } from './directPrinter';
 
 export type TicketCurrency = 'BOB' | 'USD' | 'UNSPECIFIED';
 
@@ -742,12 +743,33 @@ function waitForImages(doc: Document | null, maxWaitMs = 450): Promise<void> {
     });
 }
 
-export function printThermalTicket(
+export async function printThermalTicket(
     data: ThermalTicketData,
     templateOverride?: Partial<ReceiptTemplate> | null
 ): Promise<boolean> {
     if (typeof document === 'undefined' || typeof window === 'undefined') {
-        return Promise.resolve(false);
+        return false;
+    }
+
+    // Attempt direct ESC/POS thermal printing (Windows installed driver bridge, WebSerial, or WebUSB) if configured
+    const directCfg = getDirectPrinterConfig();
+    if (directCfg.mode !== 'browser_dialog') {
+        try {
+            const directRes = await tryDirectThermalPrint(data, templateOverride);
+            if (directRes.ok) {
+                return true;
+            }
+            if (!directCfg.fallbackToBrowser) {
+                console.warn('Impresión directa falló y el respaldo del navegador está desactivado:', directRes.error);
+                return false;
+            }
+            console.warn('Impresión directa no disponible; usando respaldo térmico del navegador:', directRes.error);
+        } catch (err) {
+            if (!directCfg.fallbackToBrowser) {
+                return false;
+            }
+            console.warn('Excepción en impresión directa; usando respaldo térmico del navegador:', err);
+        }
     }
 
     const html = buildThermalTicketHtml(data, templateOverride);

@@ -751,8 +751,8 @@ export default function POS() {
             const diff = now - lastKeyTime;
             lastKeyTime = now;
 
-            // Barcode scanners render hardware key downs at high velocity (under < 40ms)
-            const isScannerSpeed = diff < 40;
+            // Barcode scanners (USB HID & Bluetooth) render hardware key downs at high velocity (under < 80ms)
+            const isScannerSpeed = diff < 80;
 
             if (e.key === 'Enter') {
                 if (buffer.length >= 4) {
@@ -767,10 +767,12 @@ export default function POS() {
                     const normCode = cleanCode.replace(/^0+/, '');
 
                     const match = products.find(p => {
-                        if (!p.sku) return false;
-                        const cleanSku = p.sku.trim().toLowerCase();
-                        const normSku = cleanSku.replace(/^0+/, '');
-                        return cleanSku === cleanCode || normSku === normCode || normSku === cleanCode || cleanSku === normCode;
+                        const candidates = [p.sku, (p as any).barcode].filter(Boolean) as string[];
+                        return candidates.some(rawVal => {
+                            const cleanVal = String(rawVal).trim().toLowerCase();
+                            const normVal = cleanVal.replace(/^0+/, '');
+                            return cleanVal === cleanCode || normVal === normCode || normVal === cleanCode || cleanVal === normCode;
+                        });
                     });
                     if (match) {
                         addToCart(match, 1);
@@ -826,10 +828,12 @@ export default function POS() {
                 const cleanCode = barcode.toLowerCase().trim();
                 const normCode = cleanCode.replace(/^0+/, '');
                 const match = products.find(p => {
-                    if (!p.sku) return false;
-                    const cleanSku = p.sku.trim().toLowerCase();
-                    const normSku = cleanSku.replace(/^0+/, '');
-                    return cleanSku === cleanCode || normSku === normCode || normSku === cleanCode || cleanSku === normCode;
+                    const candidates = [p.sku, (p as any).barcode].filter(Boolean) as string[];
+                    return candidates.some(rawVal => {
+                        const cleanVal = String(rawVal).trim().toLowerCase();
+                        const normVal = cleanVal.replace(/^0+/, '');
+                        return cleanVal === cleanCode || normVal === normCode || normVal === cleanCode || cleanVal === normCode;
+                    });
                 });
                 if (match) {
                     addToCart(match, 1);

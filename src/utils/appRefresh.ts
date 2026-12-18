@@ -13,6 +13,7 @@ const CRITICAL_LOCAL_STORAGE_KEYS = [
     'auth_token',
     'gtr_completed_operation_ids',
     'gtr_hardware_config',
+    'gtr_direct_printer_config',
     'cached_sales_tabs',
     'cached_active_tab_id',
     'gtr_pos_active_cart_backup',

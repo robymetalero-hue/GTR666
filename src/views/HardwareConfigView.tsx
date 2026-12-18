@@ -6,6 +6,7 @@ import {
     Bluetooth, HardDrive, HelpCircle, Activity, ChevronRight, Terminal, Usb
 } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
+import DirectPrinterPanel from '../components/DirectPrinterPanel';
 
 interface DeviceSetting {
     id: string;
@@ -739,7 +740,7 @@ export default function HardwareConfigView() {
                 </div>
 
                 {/* Right content viewport */}
-                <div className="flex-1 overflow-y-auto p-4 md:p-6">
+                <div className="flex-1 overflow-y-auto overscroll-contain touch-momentum p-4 md:p-6 pb-8">
                     <AnimatePresence mode="wait">
                         {activeTab === 'status' && (
                             <motion.div
@@ -749,6 +750,13 @@ export default function HardwareConfigView() {
                                 exit={{ opacity: 0, x: -10 }}
                                 className="flex flex-col gap-6"
                             >
+                                {/* Real Direct Thermal Printer Bridge & USB Panel */}
+                                <DirectPrinterPanel
+                                    onNotify={(msg, type) => showNotification(msg, type as any)}
+                                    onLog={addLog}
+                                    paperWidth={devices.find(d => d.type === 'printer')?.additionalConfig?.paperWidth === '58mm' ? 58 : 80}
+                                />
+
                                 {/* Devices summary grid */}
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                     {devices.map(device => {
@@ -1085,11 +1093,18 @@ export default function HardwareConfigView() {
                                 initial={{ opacity: 0, x: 10 }}
                                 animate={{ opacity: 1, x: 0 }}
                                 exit={{ opacity: 0, x: -10 }}
-                                className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-205 dark:border-slate-850 p-5 md:p-6 flex flex-col gap-6"
+                                className="flex flex-col gap-6"
                             >
+                                <DirectPrinterPanel
+                                    onNotify={(msg, type) => showNotification(msg, type as any)}
+                                    onLog={addLog}
+                                    paperWidth={devices.find(d => d.type === 'printer')?.additionalConfig?.paperWidth === '58mm' ? 58 : 80}
+                                />
+
+                                <div className="bg-white dark:bg-[#0c111e] rounded-3xl border border-slate-205 dark:border-slate-850 p-5 md:p-6 flex flex-col gap-6">
                                 <div className="flex items-center gap-2 pb-3.5 border-b border-slate-100 dark:border-slate-850/60 text-indigo-500">
                                     <Printer size={16} />
-                                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-850 dark:text-white">Ajustes de Impresora Fiscal</h2>
+                                    <h2 className="text-xs font-black uppercase tracking-wider text-slate-850 dark:text-white">Ajustes Avanzados y Diagnóstico</h2>
                                 </div>
 
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1587,6 +1602,7 @@ export default function HardwareConfigView() {
                                             </div>
                                         )}
                                     </div>
+                                </div>
                                 </div>
                             </motion.div>
                         )}
